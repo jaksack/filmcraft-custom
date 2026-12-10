@@ -53,7 +53,7 @@ fn store_lut(dir: &Path, source: &Path) -> Result<bool, String> {
     Err("Too many LUTs with the same name".into())
 }
 fn import_luts(app: &mut FilmcraftApp, paths: Vec<PathBuf>) {
-    if paths.is_empty() { return; }
+    if paths.is_empty() { app.ui.status = "No supported LUT files found".into(); return; }
     let Ok(dir) = lut_dir() else { app.ui.status = "No application data directory".into(); return; };
     let mut added = 0;
     let mut reused = 0;
@@ -72,7 +72,7 @@ pub fn lut_panel(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
     ui.heading(tl!("LUT Library"));
     ui.label(tl!("Permanent library shared across projects."));
     if ui.button(tl!("Import LUTs…")).clicked() {
-        app.pick_ui(FileDialog::open_files(&["cube", "3dl"]), |app, paths| import_luts(app, paths.into_iter().map(PathBuf::from).collect()));
+        app.pick_ui(FileDialog::open_files(&["cube", "3dl"]), |app, paths| { if !paths.is_empty() { import_luts(app, paths.into_iter().map(PathBuf::from).collect()); } });
     }
     if ui.button(tl!("Import folder…")).clicked() {
         app.pick_ui(FileDialog::Folder { at: None }, |app, paths| {
@@ -94,7 +94,7 @@ pub fn lut_panel(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
     egui::ScrollArea::vertical().show(&mut ui, |ui| {
         for p in entries(&dir) {
             let name = p.file_stem().unwrap_or_default().to_string_lossy();
-            if ui.add_enabled(!clips.is_empty(), egui::Button::new(name.as_ref())).clicked() { picked = Some(Some(p.clone())); }
+            if ui.add_enabled(!clips.is_empty(), egui::Button::new(name.as_ref() as &str)).clicked() { picked = Some(Some(p.clone())); }
         }
     });
     if let Some(pick) = picked {
@@ -169,9 +169,9 @@ pub fn auto_captions(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
         for m in &list { if let Some(m_id) = m["id"].as_str() { ui.selectable_value(&mut model, m_id.to_owned(), m["name"].as_str().unwrap_or(m_id)); } }
     });
     ui.data_mut(|d| d.insert_temp(id, model.clone()));
-    let installed = list.iter().find(|m| m["id"].as_str() == Some(&model)).is_some_and(|m| m["installed"].as_bool() == Some(true));
+    let installed = list.iter().find(|m| m["id"].as_str() == Some(model.as_str())).is_some_and(|m| m["installed"].as_bool() == Some(true));
     if !installed && models["available"].as_bool() == Some(true) {
-        if let Some(m) = list.iter().find(|m| m["id"].as_str() == Some(&model)) {
+        if let Some(m) = list.iter().find(|m| m["id"].as_str() == Some(model.as_str())) {
             ui.label(format!("Model source: {} · Size: {}", m["source"], m["size"]));
         }
         if ui.button(tl!("Download selected Whisper model")).clicked() {
@@ -195,7 +195,8 @@ pub fn auto_captions(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
 mod conversion {
     use super::*;
     use std::sync::{Arc,Mutex};
-    type ResultFiles = Result<Vec<String>,String>;
+    struct Converted { files: Vec<String>, errors: Vec<String> }
+    type ResultFiles = Result<Converted,String>;
     type Task = Arc<Mutex<Option<ResultFiles>>>;
     fn convert(exe: &Path, paths: &[String], base: &Path) -> ResultFiles {
         fs::create_dir_all(base).map_err(|e| e.to_string())?;
@@ -218,7 +219,7 @@ mod conversion {
                 Err(e) => { let _ = fs::remove_file(&out); failures.push(format!("{stem}: {e}")); },
             }
         }
-        if failures.is_empty() { Ok(outputs) } else { Err(format!("{} converted; files are in {}. Errors: {}",outputs.len(),dir.display(),failures.join("; "))) }
+        Ok(Converted { files: outputs, errors: failures })
     }
     pub(super) fn show(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)).id_salt("media-converter"));
@@ -243,15 +244,16 @@ mod conversion {
             if let Ok(guard) = task.lock() {
                 match guard.as_ref() {
                     None => { busy = true; ui.label(tl!("Converting…")); ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); },
-                    Some(Ok(files)) => {
-                        ui.label(format!("{} file(s) converted",files.len()));
-                        if ui.button(tl!("Import converted files into project")).clicked() {
-                            match app.session.execute("file.import",json!({"paths":files})) {
+                    Some(Ok(result)) => {
+                        ui.label(format!("{} file(s) converted; {} failed",result.files.len(),result.errors.len()));
+                        if ui.add_enabled(!result.files.is_empty(),egui::Button::new(tl!("Import converted files into project"))).clicked() {
+                            match app.session.execute("file.import",json!({"paths":result.files})) {
                                 Ok(_) => { app.ui.status = "Converted files imported".into(); ui.data_mut(|d| d.remove::<Task>(id)); },
                                 Err(e) => app.ui.status = e.to_string(),
                             }
                         }
-                        for f in files { ui.label(f); }
+                        for f in &result.files { ui.label(f); }
+                        for e in &result.errors { ui.label(e); }
                     }
                     Some(Err(e)) => { ui.label(e); }
                 }
@@ -259,7 +261,7 @@ mod conversion {
         }
         if ui.add_enabled(!busy, egui::Button::new(tl!("Choose media to convert…"))).clicked() {
             let ctx = ui.ctx().clone();
-            app.pick_ui(FileDialog::open_files(&[]), move |_, paths| {
+            app.pick_ui(FileDialog::open_files(&["*"]), move |_, paths| {
                 if paths.is_empty() { return; }
                 let task: Task = Arc::new(Mutex::new(None));
                 ctx.data_mut(|d| d.insert_temp(id,task.clone()));
@@ -280,6 +282,29 @@ pub fn converter_panel(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_lut_is_not_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("broken.cube");
+        fs::write(&path, "not a LUT").unwrap();
+        let library = temp.path().join("library");
+        assert!(store_lut(&library, &path).is_err());
+        assert!(entries(&library).is_empty());
+    }
+    #[test]
+    fn caption_profile_preserves_track_style() {
+        let mut style = filmcraft_project::CaptionStyle::default();
+        style.font = "Custom font".into();
+        style.size = 72.0;
+        style.anchor = filmcraft_project::CaptionAnchor::Middle;
+        let roundtrip: filmcraft_project::CaptionStyle = serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+        assert_eq!(style, roundtrip);
+        let params = profile_params(&roundtrip, 42);
+        assert_eq!(params["track"], json!(42));
+        assert_eq!(params["font"], json!("Custom font"));
+        assert_eq!(params["size"], json!(72.0));
+        assert_eq!(params["anchor"], json!("middle"));
+    }
     #[test]
     fn library_deduplicates_without_overwriting() {
         let temp = tempfile::tempdir().unwrap();

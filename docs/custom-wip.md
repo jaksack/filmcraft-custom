@@ -1,0 +1,15 @@
+# FilmCraft Custom WIP
+
+Based on FilmCraft v0.21.1. This is an unsigned experimental fork, not an official ArtCraft release.
+
+## LUT Library
+Open Window > LUT Library (also present in default Editing and Color workspaces). Import LUTs or Import folder. Files are validated and copied into the custom data directory's Global LUTs folder; identical file contents of the same format are reused. A folder import reads its immediate files, not nested folders. Select timeline video or adjustment clips and click a library entry to apply the creative look. Input LUT mode is optional. Applying embeds the LUT in the project through the existing project library.
+
+## Media Converter
+Open Window > Media Converter. Install a trusted FFmpeg distribution locally with libx264 and AAC, then either make ffmpeg available on PATH or use Locate FFmpeg. Choose media and convert to MP4/H.264/AAC. The converted files are separate files in the custom data directory's Converted Media folder; originals are never changed. Click Import converted files into project when ready. Failed files are reported; partially successful batches retain their successful outputs. This is an explicit conversion tool, not an automatic failure interceptor or a guarantee that corrupted files can be recovered. HDR-to-SDR tone mapping is not included.
+
+## Automatic Captions
+Open Window > Text, then Auto Captions. Download a local Whisper model from the included catalogue if needed. Select a model and generate captions from the timeline audio. FilmCraft's own Whisper implementation runs locally on CPU, rather than controlling the separate Whisper Desktop app. Model download and transcription currently run synchronously. Edit style in Captions, then switch to Profiles to save a named style or apply one to the selected track. Profiles contain static styling; they do not contain fonts themselves or caption animation presets.
+
+## Isolation
+The Windows custom data folder defaults to %APPDATA%\\FilmCraft Custom. Extract into a fresh folder, not over an official install or an old portable package. The official in-app updater and finish-update handler are disabled. Keep backups of media, projects, and the custom data directory. No production certification until Windows GUI and representative media tests pass.
