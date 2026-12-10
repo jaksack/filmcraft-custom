@@ -16,7 +16,7 @@ use crate::FilmcraftApp;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
-const TABS: [&str; 3] = ["Transcript", "Captions", "Graphics"];
+const TABS: [&str; 5] = ["Transcript", "Captions", "Graphics", "Auto Captions", "Profiles"];
 
 /// The width a tab label needs: 7 px per character, which the strip was laid out with for Latin
 /// text, or the label as drawn if that is wider (Japanese glyphs are about twice as wide, and a
@@ -59,6 +59,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     match app.ui.text_tab.as_str() {
         "Captions" => captions(app, ui, body),
         "Transcript" => transcript(app, ui, body),
+        "Auto Captions" => super::custom_tools::auto_captions(app, ui, body),
+        "Profiles" => super::custom_tools::caption_profiles(app, ui, body),
         _ => graphics(app, ui, body),
     }
 }

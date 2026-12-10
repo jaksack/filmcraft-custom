@@ -31,6 +31,8 @@ pub enum PanelKind {
     AudioMeters,
     AudioTrackMixer,
     LumetriColor,
+    LutLibrary,
+    MediaConverter,
     LumetriScopes,
     EssentialGraphics,
     EssentialSound,
@@ -46,7 +48,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 29] = [
+    pub const ALL: [PanelKind; 31] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -64,6 +66,8 @@ impl PanelKind {
         PanelKind::AudioMeters,
         PanelKind::AudioTrackMixer,
         PanelKind::LumetriColor,
+        PanelKind::LutLibrary,
+        PanelKind::MediaConverter,
         PanelKind::LumetriScopes,
         PanelKind::EssentialGraphics,
         PanelKind::EssentialSound,
@@ -96,6 +100,8 @@ impl PanelKind {
             PanelKind::AudioMeters => "Audio Meters",
             PanelKind::AudioTrackMixer => "Audio Track Mixer",
             PanelKind::LumetriColor => "Color Grading",
+            PanelKind::LutLibrary => "LUT Library",
+            PanelKind::MediaConverter => "Media Converter",
             PanelKind::LumetriScopes => "Video Scopes",
             PanelKind::EssentialGraphics => "Essential Graphics",
             PanelKind::EssentialSound => "Essential Sound",
@@ -626,7 +632,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 hsplit(Ratio(0.42), tabs(&[LumetriScopes, Source, EffectControls], 0), tabs(&[Program], 0)),
                 hsplit(Ratio(0.3), tabs(&[Project, Info, Markers, History], 0), bottom_editing()),
             ),
-            tabs(&[LumetriColor, Effects], 0),
+            tabs(&[LumetriColor, Effects, LutLibrary], 0),
         ),
         "Effects" => hsplit(
             Ratio(0.8),
@@ -683,7 +689,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             hsplit(
                 Ratio(0.5),
                 tabs(&[Source, EffectControls, AudioClipMixer, Metadata, LumetriScopes, Text], 0),
-                hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer], 0)),
+                hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer, LutLibrary, MediaConverter], 0)),
             ),
             hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),
@@ -694,7 +700,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             hsplit(
                 Ratio(0.72),
                 hsplit(Ratio(0.5), tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0), tabs(&[Program], 0)),
-                tabs(&[Properties, EssentialGraphics, Text], 0),
+                tabs(&[Properties, EssentialGraphics, Text, LutLibrary], 0),
             ),
             hsplit(Ratio(0.29), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),

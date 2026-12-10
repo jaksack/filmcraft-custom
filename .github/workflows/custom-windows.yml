@@ -47,14 +47,14 @@ jobs:
           "CRAFT_FONTS_REQUIRED=1" >> $env:GITHUB_ENV
       - name: Compile baseline
         shell: pwsh
-        run: cargo build --release --locked -p filmcraft -p filmcraft-cli --features filmcraft/neural-voices --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked -p filmcraft -p filmcraft-cli --features filmcraft/neural-voices,filmcraft/whisper --target x86_64-pc-windows-msvc
       - name: CLI smoke test and stage unsigned portable package
         shell: pwsh
         run: |
           $bin = 'target/x86_64-pc-windows-msvc/release'
           & "$bin/filmcraft-cli.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'CLI smoke test failed' }
-          $stage = 'filmcraft-custom-baseline'
+          $stage = 'filmcraft-custom-wip'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "$bin/filmcraft.exe","$bin/filmcraft-cli.exe" $stage
           foreach ($f in 'README.md','LICENSE','LICENSE-MIT','LICENSE-APACHE','NOTICE') {
@@ -63,11 +63,11 @@ jobs:
           Get-ChildItem -Path 'craft-fonts/fonts/*/OFL.txt' -File | ForEach-Object {
             Copy-Item $_.FullName (Join-Path $stage "OFL-$($_.Directory.Name).txt")
           }
-          Set-Content "$stage/portable.txt" 'Keep application data in the adjacent data directory.'
-          Set-Content "$stage/BASELINE.txt" @('Unsigned baseline for development verification, not an approved custom release. Do not launch the editor until custom update isolation is implemented.',"Commit: $env:GITHUB_SHA")
+          Set-Content "$stage/CUSTOM.txt" 'Settings and libraries are kept in %APPDATA%\FilmCraft Custom. Extract to a new folder; do not copy over official FilmCraft.'
+          Set-Content "$stage/BASELINE.txt" @('Unsigned custom WIP; use test projects and verify the graphical editor before production use.',"Commit: $env:GITHUB_SHA")
       - uses: actions/upload-artifact@v4
         with:
-          name: filmcraft-custom-windows-baseline
-          path: filmcraft-custom-baseline/
+          name: filmcraft-custom-windows-wip
+          path: filmcraft-custom-wip/
           if-no-files-found: error
           retention-days: 14
