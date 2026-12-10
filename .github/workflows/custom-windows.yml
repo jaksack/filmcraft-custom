@@ -1,0 +1,73 @@
+name: Custom Windows baseline
+
+on:
+  push:
+    branches: [wip]
+    paths:
+      - '.github/workflows/custom-windows.yml'
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'jaksack/filmcraft-custom' && github.ref == 'refs/heads/wip'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      FILMCRAFT_REQUIRE_WINRES: '1'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+          rustup target add x86_64-pc-windows-msvc
+      - name: Get pinned optional fonts
+        shell: pwsh
+        run: |
+          git clone https://github.com/storytold/craft-fonts.git craft-fonts
+          if ($LASTEXITCODE -ne 0) { throw 'Font checkout failed' }
+          git -C craft-fonts checkout b076417b5880bd4154bd22f00695b1d28c6bea83
+          if ($LASTEXITCODE -ne 0) { throw 'Font pin checkout failed' }
+          "CRAFT_FONTS_DIR=$pwd\craft-fonts" >> $env:GITHUB_ENV
+          "CRAFT_FONTS_REQUIRED=1" >> $env:GITHUB_ENV
+      - name: Compile baseline
+        shell: pwsh
+        run: cargo build --release --locked -p filmcraft -p filmcraft-cli --features filmcraft/neural-voices --target x86_64-pc-windows-msvc
+      - name: CLI smoke test and stage unsigned portable package
+        shell: pwsh
+        run: |
+          $bin = 'target/x86_64-pc-windows-msvc/release'
+          & "$bin/filmcraft-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'CLI smoke test failed' }
+          $stage = 'filmcraft-custom-baseline'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "$bin/filmcraft.exe","$bin/filmcraft-cli.exe" $stage
+          foreach ($f in 'README.md','LICENSE','LICENSE-MIT','LICENSE-APACHE','NOTICE') {
+            if (Test-Path $f) { Copy-Item $f $stage }
+          }
+          Get-ChildItem -Path 'craft-fonts/fonts/*/OFL.txt' -File | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $stage "OFL-$($_.Directory.Name).txt")
+          }
+          Set-Content "$stage/portable.txt" 'Keep application data in the adjacent data directory.'
+          Set-Content "$stage/BASELINE.txt" @('Unsigned baseline for development verification, not an approved custom release. Do not launch the editor until custom update isolation is implemented.',"Commit: $env:GITHUB_SHA")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filmcraft-custom-windows-baseline
+          path: filmcraft-custom-baseline/
+          if-no-files-found: error
+          retention-days: 14
