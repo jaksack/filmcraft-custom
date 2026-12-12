@@ -7,6 +7,7 @@ on:
       - '.github/workflows/custom-windows.yml'
       - 'apps/**'
       - 'tools/ufc-hud-host/**'
+      - 'scripts/Update-JackCraft.ps1'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
