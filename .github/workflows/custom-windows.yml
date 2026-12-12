@@ -51,6 +51,9 @@ jobs:
       - name: Test custom library and caption profiles
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-ui-egui --lib custom_tools::tests --target x86_64-pc-windows-msvc
+      - name: Test safe timeline placement
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-engine --lib paste_media_tests --target x86_64-pc-windows-msvc
       - name: CLI smoke test and stage unsigned portable package
         shell: pwsh
         run: |

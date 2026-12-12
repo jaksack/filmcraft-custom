@@ -44,6 +44,8 @@ impl FilmcraftApp {
             crash::injected_fault("injected UI fault");
         }
         let ctx = ui.ctx().clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::custom_tools::poll_converter(self, &ctx);
         // Text to Speech panel selection and its repaint cadence are presentation state; they do
         // not poll a background queue.
         panels::tts::follow_selection(self);

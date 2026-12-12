@@ -198,6 +198,81 @@ mod conversion {
     struct Converted { files: Vec<String>, errors: Vec<String> }
     type ResultFiles = Result<Converted,String>;
     type Task = Arc<Mutex<Option<ResultFiles>>>;
+    #[derive(Clone)]
+    struct Pending {
+        task: Task,
+        epoch: u64,
+        sequence: Option<filmcraft_project::ItemId>,
+        at: filmcraft_time::Tick,
+    }
+    #[derive(Clone, Default)]
+    struct Report {
+        messages: Vec<String>,
+        retry: Vec<String>,
+    }
+    fn task_id() -> egui::Id { egui::Id::new("custom-convert-pending-v2") }
+    fn report_id() -> egui::Id { egui::Id::new("custom-convert-report-v2") }
+
+    // Process results on the UI thread even when the converter panel is closed.
+    pub(super) fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+        let Some(pending) = ctx.data(|d| d.get_temp::<Pending>(task_id())) else { return; };
+        let result = match pending.task.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => Some(Err("Conversion worker failed".into())),
+        };
+        let Some(result) = result else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        };
+        ctx.data_mut(|d| d.remove::<Pending>(task_id()));
+        let mut report = Report::default();
+        match result {
+            Err(e) => report.messages.push(e),
+            Ok(result) => {
+                report.messages.extend(result.errors);
+                if app.session.document_epoch != pending.epoch || app.session.state.active_sequence != pending.sequence {
+                    report.messages.push("Project or sequence changed during conversion. Use Add converted files to current timeline to confirm the new destination.".into());
+                    report.retry = result.files;
+                } else if !result.files.is_empty() {
+                    if pending.sequence.is_some() { app.session.set_playhead(pending.at); }
+                    place(app, result.files, &mut report);
+                }
+            }
+        }
+        app.ui.status = report.messages.join("; ");
+        ctx.data_mut(|d| d.insert_temp(report_id(), report));
+    }
+
+    fn place(app: &mut FilmcraftApp, files: Vec<String>, report: &mut Report) {
+        if files.is_empty() { return; }
+        if app.session.active_sequence().is_none() {
+            // Create a sequence matching the first readable converted clip.
+            let imported = match app.session.execute("file.import", json!({"paths": files})) {
+                Ok(v) => v,
+                Err(e) => { report.messages.push(format!("FilmCraft import failed: {e}")); report.retry.extend(files); return; }
+            };
+            let ids = imported["items"].as_array().cloned().unwrap_or_default();
+            if let Some(errors) = imported["errors"].as_array() {
+                report.messages.extend(errors.iter().map(|e| format!("FilmCraft import: {}",e.as_str().unwrap_or("Unknown error"))));
+            }
+            if ids.is_empty() { report.messages.push("No converted file was readable by FilmCraft.".into()); return; }
+            match app.session.execute("file.newSequence", json!({"fromItems":ids})) {
+                Ok(_) => report.messages.push(format!("Created timeline from {} converted file(s).",ids.len())),
+                Err(e) => report.messages.push(format!("Imported into Project, but could not create timeline: {e}")),
+            }
+            return;
+        }
+        let mut count = 0;
+        // One file per call so partial failures cannot hide successful placements.
+        for path in files {
+            match app.session.execute("edit.pasteMedia", json!({"paths":[path],"place":true,"insert":false})) {
+                Ok(v) if v["clips"].as_array().is_some_and(|a| !a.is_empty()) => count += 1,
+                Ok(_) => report.messages.push(format!("FilmCraft imported no timeline clips for {path}")),
+                Err(e) => report.messages.push(format!("Could not add {path} to timeline: {e}")),
+            }
+        }
+        report.messages.insert(0,format!("Added {count} converted file(s) directly to timeline."));
+    }
     fn convert(exe: &Path, paths: &[String], base: &Path) -> ResultFiles {
         fs::create_dir_all(base).map_err(|e| e.to_string())?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
@@ -237,34 +312,25 @@ mod conversion {
                 }
             });
         }
-        let id = egui::Id::new("custom-convert-task");
-        let task = ui.data(|d| d.get_temp::<Task>(id));
-        let mut busy = false;
-        if let Some(task) = task {
-            if let Ok(guard) = task.lock() {
-                match guard.as_ref() {
-                    None => { busy = true; ui.label(tl!("Converting…")); ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); },
-                    Some(Ok(result)) => {
-                        ui.label(format!("{} file(s) converted; {} failed",result.files.len(),result.errors.len()));
-                        if ui.add_enabled(!result.files.is_empty(),egui::Button::new(tl!("Import converted files into project"))).clicked() {
-                            match app.session.execute("file.import",json!({"paths":result.files})) {
-                                Ok(_) => { app.ui.status = "Converted files imported".into(); ui.data_mut(|d| d.remove::<Task>(id)); },
-                                Err(e) => app.ui.status = e.to_string(),
-                            }
-                        }
-                        for f in &result.files { ui.label(f); }
-                        for e in &result.errors { ui.label(e); }
-                    }
-                    Some(Err(e)) => { ui.label(e); }
-                }
+        let busy = ui.ctx().data(|d| d.get_temp::<Pending>(task_id()).is_some());
+        if busy { ui.label(tl!("Converting… files will be added to the timeline automatically.")); }
+        if let Some(mut report) = ui.ctx().data(|d| d.get_temp::<Report>(report_id())) {
+            for message in &report.messages { ui.label(message); }
+            if !busy && !report.retry.is_empty() && ui.button(tl!("Add converted files to current timeline")).clicked() {
+                let files = std::mem::take(&mut report.retry);
+                place(app, files, &mut report);
+                app.ui.status = report.messages.join("; ");
+                ui.ctx().data_mut(|d| d.insert_temp(report_id(), report));
             }
         }
         if ui.add_enabled(!busy, egui::Button::new(tl!("Choose media to convert…"))).clicked() {
             let ctx = ui.ctx().clone();
-            app.pick_ui(FileDialog::open_files(&["*"]), move |_, paths| {
+            app.pick_ui(FileDialog::open_files(&["*"]), move |app, paths| {
                 if paths.is_empty() { return; }
                 let task: Task = Arc::new(Mutex::new(None));
-                ctx.data_mut(|d| d.insert_temp(id,task.clone()));
+                let pending = Pending { task: task.clone(), epoch: app.session.document_epoch,
+                    sequence: app.session.state.active_sequence, at: app.session.playhead() };
+                ctx.data_mut(|d| { d.remove::<Report>(report_id()); d.insert_temp(task_id(),pending); });
                 std::thread::spawn(move || {
                     let result = convert(Path::new(&exe),&paths,&base.join("Converted Media"));
                     if let Ok(mut slot) = task.lock() { *slot = Some(result); }
@@ -272,9 +338,12 @@ mod conversion {
                 });
             });
         }
+        ui.label(tl!("Converted files are placed at the original playhead on free tracks. If no timeline exists, a new one is created."));
         ui.label(tl!("Requires FFmpeg installed locally. HDR tone mapping is not yet supported; check converted colours."));
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_converter(app: &mut FilmcraftApp, ctx: &egui::Context) { conversion::poll(app, ctx); }
 pub fn converter_panel(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
     #[cfg(not(target_arch = "wasm32"))] conversion::show(app, ui, rect);
     #[cfg(target_arch = "wasm32")] crate::dock::placeholder(ui, rect, &app.tokens, "Desktop only");
