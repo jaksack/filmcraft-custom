@@ -33,6 +33,7 @@ pub enum PanelKind {
     LumetriColor,
     LutLibrary,
     MediaConverter,
+    UfcHudStudio,
     LumetriScopes,
     EssentialGraphics,
     EssentialSound,
@@ -48,7 +49,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 31] = [
+    pub const ALL: [PanelKind; 32] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -68,6 +69,7 @@ impl PanelKind {
         PanelKind::LumetriColor,
         PanelKind::LutLibrary,
         PanelKind::MediaConverter,
+        PanelKind::UfcHudStudio,
         PanelKind::LumetriScopes,
         PanelKind::EssentialGraphics,
         PanelKind::EssentialSound,
@@ -102,6 +104,7 @@ impl PanelKind {
             PanelKind::LumetriColor => "Color Grading",
             PanelKind::LutLibrary => "LUT Library",
             PanelKind::MediaConverter => "Media Converter",
+            PanelKind::UfcHudStudio => "UFC HUD Studio",
             PanelKind::LumetriScopes => "Video Scopes",
             PanelKind::EssentialGraphics => "Essential Graphics",
             PanelKind::EssentialSound => "Essential Sound",

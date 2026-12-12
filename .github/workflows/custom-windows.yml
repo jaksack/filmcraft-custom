@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/custom-windows.yml'
       - 'apps/**'
+      - 'tools/ufc-hud-host/**'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -30,6 +31,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build original HUD Studio Windows host
+        shell: pwsh
+        run: |
+          dotnet publish tools/ufc-hud-host/UfcHudHost.csproj -c Release -r win-x64 --self-contained true -o "$env:RUNNER_TEMP/UfcHudHost"
+          if ($LASTEXITCODE -ne 0) { throw 'HUD host build failed' }
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP/UfcHudHost/UfcHudHost.exe" -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'HUD host manifest smoke test failed' }
       - name: Rust toolchain
         shell: pwsh
         run: |
@@ -63,6 +74,7 @@ jobs:
           $stage = 'filmcraft-custom-wip'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "$bin/filmcraft.exe","$bin/filmcraft-cli.exe" $stage
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/UfcHudHost" -Destination "$stage/UfcHudHost" -Recurse
           foreach ($f in 'README.md','LICENSE','LICENSE-MIT','LICENSE-APACHE','NOTICE') {
             if (Test-Path $f) { Copy-Item $f $stage }
           }
