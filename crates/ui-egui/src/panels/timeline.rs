@@ -286,6 +286,54 @@ fn label_color(app: &FilmcraftApp, l: filmcraft_project::Label) -> Color32 {
     crate::panels::settings::label_color(app, l)
 }
 
+/// The edit-settings clipboard is deliberately separate from normal media copy/paste.
+fn edit_settings_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect) {
+    let t = app.tokens;
+    ui.painter().rect_filled(bar, 0.0, t.panel_bg);
+    ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.separator));
+    let mut toolbar = ui.new_child(
+        egui::UiBuilder::new().id_salt("timeline-edit-settings").max_rect(bar.shrink2(vec2(6.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    toolbar.set_clip_rect(bar.intersect(ui.clip_rect()));
+    let copied = app.session.copied_edit_settings_name().map(str::to_owned);
+    for (cmd, label) in [("edit.copyEditSettings", tl!("Copy Edit Settings")), ("edit.pasteEditSettings", tl!("Paste Edit Settings"))] {
+        let why = filmcraft_engine::find_command(cmd).and_then(|c| (c.enabled)(&app.session).err());
+        let r = toolbar.add_enabled(why.is_none(), egui::Button::new(label).min_size(vec2(0.0, 24.0)));
+        app.auto.add_response(&format!("timeline.{cmd}"), &r, label);
+        let r = if let Some(why) = why {
+            r.on_disabled_hover_text(why)
+        } else if cmd == "edit.pasteEditSettings" {
+            r.on_hover_text(tlf!("Replace the selected clips' edit settings with those from {name}", name = copied.as_deref().unwrap_or_default()))
+        } else {
+            r.on_hover_text(tl!("Copy the selected clip's visual and audio edits without copying its media"))
+        };
+        if r.clicked() {
+            match app.session.execute(cmd, json!({})) {
+                Ok(_) => {}
+                Err(e) => app.ui.status = e.to_string(),
+            }
+        }
+    }
+    if let Some(name) = copied {
+        if toolbar.available_width() >= 150.0 {
+            let clear = toolbar.add(egui::Button::new(tl!("Clear")).min_size(vec2(0.0, 24.0))).on_hover_text(tl!("Clear copied edit settings"));
+            app.auto.add_response("timeline.edit.clearEditSettings", &clear, tl!("Clear copied edit settings"));
+            if clear.clicked()
+                && let Err(e) = app.session.execute("edit.clearEditSettings", json!({}))
+            {
+                app.ui.status = e.to_string();
+            }
+            let label = if app.session.is_enabled("edit.pasteEditSettings") {
+                tlf!("Paste edit settings from {name}?", name = name)
+            } else {
+                tlf!("Copied: {name}", name = name)
+            };
+            let prompt = toolbar.add(egui::Label::new(&label).truncate());
+            app.auto.add_response("timeline.editSettings.prompt", &prompt, &label);
+        }
+    }
+}
+
 /// Draw the Timeline and run its interaction. A missing or damaged active sequence shows the empty state; `stable_dt` is capped, and a project snapshot is kept
 /// while commands mutate the session.
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
@@ -302,6 +350,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let Some(seq) = app.session.state.active_sequence.and_then(|id| project.sequence(id)) else {
         empty_state(app, ui, rect);
         return;
+    };
+    // A non-modal question and actions live above the ruler, never over the clips.
+    // Keep the row's height constant as selection changes so a click cannot move the timeline.
+    let rect = if rect.width() >= 310.0 && rect.height() >= 175.0 {
+        let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 30.0));
+        edit_settings_bar(app, ui, bar);
+        Rect::from_min_max(pos2(rect.min.x, bar.max.y), rect.max)
+    } else {
+        rect
     };
     let rate = seq.settings.frame_rate;
     let header_w = app.ui.timeline.header_w;

@@ -112,3 +112,26 @@ fn timeline_has_a_tab_per_open_sequence() {
     assert!(d.has_timeline());
     assert!(d.has(&format!("timeline.tab.{main}")));
 }
+
+/// Selecting a destination offers the non-modal paste question without changing any edits
+/// until the user confirms with the toolbar button.
+#[test]
+fn edit_settings_timeline_copy_prompt_and_paste() {
+    let mut d = Driver::new();
+    let (a, b) = (d.v1(0), d.v1(2));
+    d.exec("effects.setParam", json!({"clip": a.id.0, "effect": "motion", "param": "rotation", "value": 37.0}));
+    d.click(&format!("timeline.clip.{}", a.id.0));
+    d.click("timeline.edit.copyEditSettings");
+    assert_eq!(d.app().session.copied_edit_settings_name(), Some(a.name.as_str()));
+    d.click(&format!("timeline.clip.{}", b.id.0));
+    let prompt = d.find_element("timeline.editSettings.prompt").expect("paste question after selecting the destination");
+    assert!(prompt["label"].as_str().unwrap().contains(&a.name));
+    assert_eq!(d.find_element("timeline.edit.pasteEditSettings").unwrap()["enabled"], true);
+    assert_eq!(d.v1(2), b, "selection alone does not apply the copied edits");
+    d.click("timeline.edit.pasteEditSettings");
+    let got = d.v1(2);
+    assert_eq!(got.effect("motion").unwrap().param("rotation").unwrap().value.as_f64(), Some(37.0));
+    assert_eq!((got.id, got.item, got.start, got.duration), (b.id, b.item, b.start, b.duration));
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.v1(2), b);
+}

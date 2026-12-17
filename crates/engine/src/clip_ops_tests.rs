@@ -1471,3 +1471,124 @@ fn rename_takes_several_clips() {
     s.execute("clip.rename", json!({"clips": ids, "name": "Both"})).unwrap();
     assert_eq!(s.history.undo.len(), undo);
 }
+
+#[test]
+fn edit_settings_replace_picture_and_linked_sound_and_are_undoable() {
+    use filmcraft_project::{ParamValue, find_effect};
+    let mut s = demo();
+    let (src, dst) = (v1(&s)[0].clone(), v1(&s)[2].clone());
+    let (src_audio, dst_audio) = {
+        let q = s.active_sequence().unwrap();
+        (q.audio_tracks[0].items[0].id, q.audio_tracks[0].items[2].id)
+    };
+    s.edit_sequence("Test clip settings", |q, _, _| {
+        let (_, a) = q.find_item_mut(src.id).unwrap();
+        a.speed = 0.75;
+        a.reverse = true;
+        a.scale_to_frame = true;
+        a.frame_hold = Some(a.source_in);
+        a.hold_filters = true;
+        a.time_interpolation = TimeInterpolation::FrameBlending;
+        let (start, end) = (a.source_in, a.source_out());
+        let motion = a.effect_mut("motion").unwrap();
+        motion.param_mut("rotation").unwrap().value = ParamValue::Float(28.0);
+        let scale = motion.param_mut("scale").unwrap();
+        scale.put_keyframe(start, ParamValue::Float(150.0));
+        scale.put_keyframe(end, ParamValue::Float(200.0));
+        let mut grade = find_effect("lumetri").unwrap().instance();
+        grade.param_mut("input_lut").unwrap().value = ParamValue::Text("test-look.cube".into());
+        grade.param_mut("temperature").unwrap().value = ParamValue::Float(32.0);
+        a.effects.push(grade);
+        a.effects.push(find_effect("gaussian_blur").unwrap().instance());
+        let (_, a) = q.find_item_mut(src_audio).unwrap();
+        a.speed = 0.75;
+        a.reverse = true;
+        a.maintain_pitch = true;
+        a.gain_db = 6.0;
+        a.effect_mut("volume").unwrap().param_mut("level").unwrap().value = ParamValue::Float(-14.0);
+        let (_, b) = q.find_item_mut(dst.id).unwrap();
+        b.effects.push(find_effect("drop_shadow").unwrap().instance());
+        b.effects.push(find_effect("gaussian_blur").unwrap().instance());
+        Ok(())
+    })
+    .unwrap();
+    let (source, source_audio) = (clip(&s, src.id.0), clip(&s, src_audio.0));
+    let (before, before_audio) = (clip(&s, dst.id.0), clip(&s, dst_audio.0));
+    select(&mut s, &[src.id.0]);
+    s.execute("edit.copyEditSettings", json!({})).unwrap();
+    // Normal media copying remains independent, and copying edit settings does not make an undo step.
+    select(&mut s, &[dst.id.0]);
+    s.execute("edit.copy", json!({})).unwrap();
+    let regular_clipboard = s.state.clipboard.clone();
+    let marks = s.history.undo.len();
+    let result = s.execute("edit.pasteEditSettings", json!({})).unwrap();
+    assert_eq!(result["changed"], 2);
+    assert_eq!(s.history.undo.len(), marks + 1);
+    assert_eq!(s.state.clipboard, regular_clipboard);
+    let (got, sound) = (clip(&s, dst.id.0), clip(&s, dst_audio.0));
+    for (after, old) in [(&got, &before), (&sound, &before_audio)] {
+        assert_eq!(
+            (after.id, after.item, after.start, after.duration, after.source_in, after.link),
+            (old.id, old.item, old.start, old.duration, old.source_in, old.link)
+        );
+    }
+    assert_eq!(got.effects.iter().map(|e| &e.effect).collect::<Vec<_>>(), source.effects.iter().map(|e| &e.effect).collect::<Vec<_>>());
+    assert_eq!(got.effect("lumetri"), source.effect("lumetri"), "the LUT and color adjustment are preserved");
+    assert_eq!(got.effect("gaussian_blur"), source.effect("gaussian_blur"), "no duplicate effect");
+    assert!(got.effect("drop_shadow").is_none());
+    assert_eq!(got.speed, source.speed);
+    assert_eq!(got.reverse, source.reverse);
+    assert_eq!(got.scale_to_frame, source.scale_to_frame);
+    assert_eq!(got.time_interpolation, source.time_interpolation);
+    assert_eq!(got.hold_filters, source.hold_filters);
+    assert_eq!(got.frame_hold, Some(got.source_in));
+    assert_eq!(f64_param(&got, "motion", "rotation"), f64_param(&source, "motion", "rotation"));
+    let scale = got.effect("motion").unwrap().param("scale").unwrap();
+    assert_eq!(scale.keyframes.iter().map(|k| k.time).collect::<Vec<_>>(), vec![got.source_in, got.source_out()]);
+    assert_eq!(sound.effects, source_audio.effects);
+    assert_eq!(sound.gain_db, source_audio.gain_db);
+    assert_eq!(sound.maintain_pitch, source_audio.maintain_pitch);
+    // Undo must restore both sides in one step.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(clip(&s, dst.id.0), before);
+    assert_eq!(clip(&s, dst_audio.0), before_audio);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(clip(&s, dst.id.0), got);
+    assert_eq!(clip(&s, dst_audio.0), sound);
+    // Repeated paste replaces, rather than adding another LUT/blur or new undo step.
+    let marks = s.history.undo.len();
+    let repeated = s.execute("edit.pasteEditSettings", json!({})).unwrap();
+    assert_eq!(repeated["changed"], 0);
+    assert_eq!(s.history.undo.len(), marks);
+    assert_eq!(clip(&s, dst.id.0), got);
+    assert_eq!(clip(&s, dst_audio.0), sound);
+}
+
+#[test]
+fn edit_settings_snapshot_and_locked_destination_are_safe() {
+    let mut s = demo();
+    let (src, dst) = (v1(&s)[0].id, v1(&s)[1].id);
+    s.execute("effects.setParam", json!({"clip": src.0, "effect": "motion", "param": "rotation", "value": 22.0})).unwrap();
+    s.execute("edit.copyEditSettings", json!({"clips": [src.0]})).unwrap();
+    assert_ne!(s.copied_edit_settings_name(), None);
+    s.execute("effects.setParam", json!({"clip": src.0, "effect": "motion", "param": "rotation", "value": 36.0})).unwrap();
+    select(&mut s, &[dst.0]);
+    s.edit_sequence("Lock audio", |q, _, _| {
+        q.audio_tracks[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let before = s.project.clone();
+    assert!(s.execute("edit.pasteEditSettings", json!({"clips": [dst.0]})).is_err());
+    assert_eq!(*s.project, *before, "locked audio prevents the whole paste");
+    s.edit_sequence("Unlock audio", |q, _, _| {
+        q.audio_tracks[0].locked = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.pasteEditSettings", json!({"clips": [dst.0]})).unwrap();
+    assert_eq!(f64_param(&clip(&s, dst.0), "motion", "rotation"), 22.0, "paste uses the stored values, not later changes to the source");
+    assert!(s.execute("edit.pasteEditSettings", json!({"clips": [99999999]})).is_err());
+    s.execute("edit.clearEditSettings", json!({})).unwrap();
+    assert!(!s.is_enabled("edit.pasteEditSettings"));
+}

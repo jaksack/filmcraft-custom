@@ -58,6 +58,8 @@ macro_rules! label_cmd {
 mod audio_options;
 mod common;
 mod edit_menu;
+mod edit_settings;
+pub use edit_settings::EditSettingsClipboard;
 mod enabled;
 mod file;
 mod replace;
@@ -107,6 +109,9 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("file.closeProject", "Close Project", &["File"], Some("Cmd+Shift+W"), r#"{"force":bool?}"#, always, close_project),
         spec("file.saveAll", "Save All", &["File"], None, "{}", always, |s, _| s.execute("file.save", json!({}))),
         // ---------------- Edit ----------------
+        spec("edit.copyEditSettings", "Copy Edit Settings", &["Edit"], None, r#"{"clips":[id]?}"#, edit_settings::can_copy, edit_settings::copy),
+        spec("edit.pasteEditSettings", "Paste Edit Settings", &["Edit"], None, r#"{"clips":[id]?}"#, edit_settings::can_paste, edit_settings::paste),
+        spec("edit.clearEditSettings", "Clear Copied Edit Settings", &["Edit"], None, "{}", edit_settings::can_clear, edit_settings::clear),
         spec(
             "edit.pasteAttributes",
             "Paste Attributes…",
@@ -313,7 +318,10 @@ pub(crate) fn apply_layout(v: &mut Vec<CommandSpec>) {
         (At::After("file.newBin"), vec!["file.newBinFromSelection", "file.newOfflineFile"]),
         (At::Before("file.save"), vec!["file.closeProject"]),
         (At::After("file.saveCopy"), vec!["file.saveAll"]),
-        (At::After("edit.pasteInsert"), vec!["edit.pasteAttributes", "edit.removeAttributes"]),
+        (
+            At::After("edit.pasteInsert"),
+            vec!["edit.pasteAttributes", "edit.removeAttributes", "edit.copyEditSettings", "edit.pasteEditSettings", "edit.clearEditSettings"],
+        ),
         (At::After("edit.selectAll"), vec!["edit.selectAllMatching"]),
         (At::After("edit.duplicate"), edit_tail),
         (

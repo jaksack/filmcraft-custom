@@ -417,6 +417,9 @@ pub struct EditorState {
     /// Timeline clipboard (serialized track items with their relative track index).
     #[serde(skip)]
     pub clipboard: Vec<(TrackKind, usize, filmcraft_project::TrackItem)>,
+    /// Independent, project-scoped clip edit-settings clipboard.
+    #[serde(skip)]
+    pub edit_settings_clipboard: Option<Arc<clip_ops::EditSettingsClipboard>>,
     pub default_video_transition: String,
     pub default_audio_transition: String,
     /// Selected edit points (trim mode).
