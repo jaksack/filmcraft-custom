@@ -983,10 +983,20 @@ fn param_value_widget(
             app.auto.add(&auto_id, rect, pd.label);
             match pick {
                 Some(crate::panels::lumetri::LutPick::Lut(r)) => set = Some(json!(r)),
+                Some(crate::panels::lumetri::LutPick::Path(path)) => {
+                    match app.session.execute("lut.import", json!({"path":path})) {
+                        Ok(r) => set = Some(r["ref"].clone()),
+                        Err(err) => app.ui.status = err.to_string(),
+                    }
+                }
                 Some(crate::panels::lumetri::LutPick::Browse) => {
                     let (param, clip, mask, label) = (pd.id.to_string(), clip.0, mask, pd.label);
                     app.pick_ui(crate::native_dialogs::FileDialog::open_file(tl!("LUT"), &["cube", "3dl"]), move |app, paths| {
                         let Some(path) = paths.into_iter().next() else { return };
+                        let path = match super::custom_tools::add_global_lut(std::path::Path::new(&path)) {
+                            Ok(p) => p,
+                            Err(e) => { app.ui.status = e; return; }
+                        };
                         // importing into the LUT library and setting the parameter undo as one step
                         let r = app.session.edit_group(label, |s| {
                             let r = s.execute("lut.import", json!({"path": path}))?["ref"].clone();

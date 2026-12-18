@@ -109,8 +109,56 @@ fn free_track(s: &mut Session, kind: TrackKind, start: Tick, end: Tick) -> Resul
     added[key][0].as_u64().map(TrackId).ok_or_else(|| EngineError::Other("no track was added".into()))
 }
 
+/// Import rendered HUD sections at their native rates and put them back-to-back on a
+/// dedicated overlay track. One undo step; the selection is grouped for moving together.
+fn add_hud(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "custom.addHud";
+    let sections = p["sections"].as_array().filter(|v| !v.is_empty() && v.len() <= 3).ok_or_else(|| bad(cmd, "need 1–3 HUD sections"))?;
+    if s.active_sequence().is_none() { return Err(EngineError::NoSequence); }
+    let time = p.get("time").and_then(Value::as_i64).map(Tick).unwrap_or(s.playhead());
+    s.edit_group("Add HUD to Timeline", |s| {
+        let mut items = Vec::new();
+        for section in sections {
+            let path = section["path"].as_str().ok_or_else(|| bad(cmd, "need section path"))?;
+            let fps = section["fps"].as_u64().ok_or_else(|| bad(cmd, "need HUD source rate"))?;
+            let id = match fps {
+                0 => {
+                    let r = s.execute("file.import", json!({"paths":[path]}))?;
+                    ItemId(r["items"][0].as_u64().ok_or_else(|| bad(cmd, "still import failed"))?)
+                }
+                1 | 30 => {
+                    let (id, count, missing) = crate::commands::import_image_sequence_at_rate(s, path, None, filmcraft_time::FrameRate::new(fps as i64, 1))?;
+                    if count == 0 || !missing.is_empty() { return Err(bad(cmd, "HUD frames are incomplete")); }
+                    id
+                }
+                _ => return Err(bad(cmd, "unsupported HUD source rate")),
+            };
+            if !s.project.item(id).is_some_and(|i| i.has_video() && !i.has_audio()) {
+                return Err(bad(cmd, "HUD section must be video-only"));
+            }
+            items.push(id.0);
+        }
+        let placed = s.execute("timeline.place", json!({"items": items, "track":"new", "time":time.0, "audio":false, "insert":false}))?;
+        let clips = placed["clips"].as_array().ok_or_else(|| bad(cmd, "HUD placement failed"))?;
+        if clips.len() != items.len() { return Err(bad(cmd, "HUD placement incomplete")); }
+        s.execute("timeline.select", json!({"clips":clips}))?;
+        if clips.len() > 1 { s.execute("clip.group", json!({}))?; }
+        Ok(json!({"items":items,"clips":clips}))
+    })
+}
+
 pub(crate) fn commands() -> Vec<CommandSpec> {
     vec![CommandSpec {
+        id: "custom.addHud",
+        label: "Add HUD to Timeline",
+        menu: &[],
+        shortcut: None,
+        params: r#"{"sections":[{"path":str,"fps":0|1|30}],"time":ticks?}"#,
+        enabled: always,
+        run: add_hud,
+        journal: true,
+        named: crate::commands::NamedKeys::NONE,
+    }, CommandSpec {
         id: "edit.pasteMedia",
         label: "Paste Media",
         menu: &[],

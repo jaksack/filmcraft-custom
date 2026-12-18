@@ -171,3 +171,35 @@ fn pasted_images_are_saved_next_to_the_project() {
     assert!(s.project.items.values().any(|i| i.name == "Pasted Image 2.png"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hud_sections_keep_native_rates_and_move_as_one_overlay() {
+    let dir = tmp_dir("hud-sections");
+    let mut s = demo();
+    let before = clips(&s);
+    let undo = s.history.undo.len();
+    let at = s.playhead();
+    // 30 frames at 30fps = one second; 3 countdown frames = three seconds.
+    for i in 0..30 { write_png(&dir.join(format!("intro_{i:06}.png"))); }
+    for i in 0..3 { write_png(&dir.join(format!("hold_{i:06}.png"))); }
+    let r = s.execute("custom.addHud", json!({"time":at.0,"sections":[
+        {"path":dir.join("intro_000000.png"),"fps":30},{"path":dir.join("hold_000000.png"),"fps":1}
+    ]})).unwrap();
+    let ids = pasted(&r);
+    assert_eq!(ids.len(), 2);
+    let q = s.active_sequence().unwrap();
+    let (t1, a) = q.find_item(ClipId(ids[0])).unwrap();
+    let (t2, b) = q.find_item(ClipId(ids[1])).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(q.video_tracks.last().unwrap().id, t1);
+    assert_eq!(a.start, at);
+    assert_eq!(b.start, a.end());
+    assert_eq!(a.duration, s.sequence_rate().snap_nearest(Tick::from_seconds_f64(1.0)));
+    assert_eq!(b.duration, s.sequence_rate().snap_nearest(Tick::from_seconds_f64(3.0)));
+    assert!(a.group.is_some() && a.group == b.group);
+    assert!(before.iter().all(|c| clips(&s).contains(c)));
+    assert_eq!(s.history.undo.len(), undo + 1);
+    assert_eq!(s.undo().as_deref(), Some("Add HUD to Timeline"));
+    assert_eq!(clips(&s), before);
+    let _ = std::fs::remove_dir_all(dir);
+}

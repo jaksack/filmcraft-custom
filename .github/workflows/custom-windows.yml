@@ -66,6 +66,12 @@ jobs:
       - name: Test safe timeline placement
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib paste_media_tests --target x86_64-pc-windows-msvc
+      - name: Test portable saved color grades
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-engine --lib saved_grade_ --target x86_64-pc-windows-msvc
+      - name: Test merged grading workspace migration
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-ui-egui --lib grading_panel_ --target x86_64-pc-windows-msvc
       - name: Test clip edit settings clipboard
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib edit_settings_ --target x86_64-pc-windows-msvc

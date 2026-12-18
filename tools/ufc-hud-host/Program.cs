@@ -89,7 +89,7 @@ Fight_Timer_HUD.html|a5e4521845f5258747d60223729d1069e21afbfcb5cf625f3314571484a
         {
             using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("abc"));
             return Files.Count == 19 && Files.Values.All(h => h.Length == 64)
-                && ArchiveSha.Length == 64 && Hash(input) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                && StudioIntegration.SelfTest() && ArchiveSha.Length == 64 && Hash(input) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 ? 0 : 1;
         }
         ApplicationConfiguration.Initialize();
@@ -118,6 +118,8 @@ Fight_Timer_HUD.html|a5e4521845f5258747d60223729d1069e21afbfcb5cf625f3314571484a
             using var form = new Form { Text = "UFC HUD Studio — JackCraft", Width = 1500, Height = 1000, MinimumSize = new Size(900, 650), StartPosition = FormStartPosition.CenterScreen };
             using var web = new WebView2 { Dock = DockStyle.Fill };
             form.Controls.Add(web);
+            string? inbox = args.Length == 2 && args[0] == "--inbox" ? Path.GetFullPath(args[1]) : null;
+            var integration = new StudioIntegration(form, data, inbox);
             form.Shown += async (_, _) =>
             {
                 try
@@ -132,6 +134,7 @@ Fight_Timer_HUD.html|a5e4521845f5258747d60223729d1069e21afbfcb5cf625f3314571484a
                     core.Settings.IsWebMessageEnabled = false;
                     core.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith(Origin, StringComparison.Ordinal)) e.Cancel = true; };
                     core.NewWindowRequested += (_, e) => e.Handled = true;
+                    integration.Attach(core);
                     core.Navigate(Origin + "UFC_HUD_Studio.html");
                 }
                 catch (Exception e)

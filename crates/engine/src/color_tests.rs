@@ -446,3 +446,44 @@ fn export_cube_goes_through_the_host_and_refuses_a_masked_lumetri() {
     assert!(s.execute("lumetri.exportCube", json!({"path": other})).is_err());
     assert!(files.read_file(other).is_err());
 }
+
+#[test]
+fn saved_grade_embeds_luts_and_replaces_adjustments_across_projects() {
+    let path = tmp("saved-grade.cube");
+    std::fs::write(&path, Lut::from_cube(Lut3d::from_fn(17, |c| [c[2], c[1], c[0]])).to_cube()).unwrap();
+    let mut source = demo();
+    let clip = pick_clip(&mut source);
+    source.execute("lumetri.setLook", json!({"path":path})).unwrap();
+    let index = source.active_sequence().unwrap().find_item(clip).unwrap().1.effects.iter().position(|e| e.effect == "lumetri").unwrap();
+    source.execute("effects.setParam", json!({"clip":clip.0,"effect":index,"param":"saturation","value":73})).unwrap();
+    source.execute("effects.setParam", json!({"clip":clip.0,"effect":index,"param":"vignette_amount","value":-1.5})).unwrap();
+    let profile = source.execute("lumetri.captureProfile", json!({"clip":clip.0})).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut dest = demo();
+    let target = pick_clip(&mut dest);
+    dest.execute("lumetri.setLook", json!({"lut":"builtin:look-monochrome"})).unwrap();
+    let before = dest.project.clone();
+    dest.execute("lumetri.applyProfile", json!({"clips":[target.0],"profile":profile})).unwrap();
+    let applied = dest.execute("lumetri.captureProfile", json!({"clip":target.0})).unwrap();
+    assert_eq!(applied["effects"][0]["params"]["saturation"], profile["effects"][0]["params"]["saturation"]);
+    assert_eq!(applied["effects"][0]["params"]["vignette_amount"], profile["effects"][0]["params"]["vignette_amount"]);
+    assert_eq!(applied["luts"][0]["text"], profile["luts"][0]["text"]);
+    assert_eq!(dest.active_sequence().unwrap().find_item(target).unwrap().1.effects.iter().filter(|e| e.effect == "lumetri").count(), 1);
+    assert!(lumetri_text(&dest, target, "look_lut").starts_with("lib:"));
+    assert_eq!(dest.undo().as_deref(), Some("Apply Saved Color Grade"));
+    assert_eq!(dest.project.luts, before.luts);
+    assert_eq!(lumetri_text(&dest, target, "look_lut"), "builtin:look-monochrome");
+}
+
+#[test]
+fn saved_grade_missing_embedded_lut_is_atomic() {
+    let mut s = demo();
+    let clip = pick_clip(&mut s);
+    s.execute("lumetri.setLook", json!({"lut":"builtin:look-monochrome"})).unwrap();
+    let mut profile = s.execute("lumetri.captureProfile", json!({"clip":clip.0})).unwrap();
+    profile["effects"][0]["params"]["look_lut"]["value"] = json!({"Text":"lib:missing"});
+    let undo = s.history.undo.len();
+    assert!(s.execute("lumetri.applyProfile", json!({"profile":profile})).is_err());
+    assert_eq!(s.history.undo.len(), undo);
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), "builtin:look-monochrome");
+}

@@ -30,12 +30,20 @@ fn selected(app: &FilmcraftApp) -> Option<(ClipId, filmcraft_project::TrackItem)
 }
 
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 6.0))).id_salt("lumetri2"));
+    egui::ScrollArea::vertical().id_salt("combined-grade").auto_shrink([false, false]).show(&mut bui, |ui| show_contents(app, ui));
+}
+
+fn show_contents(app: &mut FilmcraftApp, bui: &mut egui::Ui) {
     let t = app.tokens;
+    let chosen = selected(app);
+    super::custom_tools::lut_library(app, bui);
+    super::custom_tools::saved_grades(app, bui, chosen.as_ref().map(|(clip, _)| *clip));
+    bui.separator();
     let Some((clip, it)) = selected(app) else {
-        crate::dock::placeholder(ui, rect, &t, tl!("(no clip selected)"));
+        bui.label(tl!("Select a video clip to edit its color grade."));
         return;
     };
-    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 6.0))).id_salt("lumetri2"));
     let Some(idx) = it.effects.iter().position(|e| e.effect == "lumetri") else {
         bui.add_space(8.0);
         bui.label(egui::RichText::new(tlf!("Master · {name}", name = it.name)).color(t.text_dim));
@@ -68,7 +76,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let set = |actions: &mut Actions, param: &str, v: Value| actions.push(json!({"clip": clip.0, "effect": idx, "param": param, "value": v}));
     let mut sections: Vec<&'static str> = Vec::new();
     let mut lut_actions: Vec<(&'static str, Value)> = Vec::new();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut bui, |ui| {
+    {
+        let ui = &mut *bui;
         if open_section(ui, app, &e, "Basic Correction", "basic_on", "basic", &mut sections) {
             lut_combo(ui, app, &e, "input_lut", tl!("Input LUT"), true, &mut lut_actions);
             sub(ui, &t, tl!("Color"));
@@ -236,14 +245,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         ui.add_space(20.0);
-    });
+    }
     for (id, r, label) in auto_rows {
         if r.is_positive() {
             app.auto.add(&id, r, label);
         }
     }
     // a dragged value is one undo step, as in Effect Controls
-    crate::panels::effect_controls::run(app, ui.ctx(), actions.into_iter().map(|a| ("effects.setParam".to_string(), a)).collect());
+    crate::panels::effect_controls::run(app, bui.ctx(), actions.into_iter().map(|a| ("effects.setParam".to_string(), a)).collect());
     for sec in sections {
         if let Err(err) = app.session.execute("lumetri.setSection", json!({"clip": clip.0, "section": sec})) {
             app.ui.status = err.to_string();
@@ -262,8 +271,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let (cmd, clip) = (cmd.to_string(), clip.0);
             app.pick_ui(FileDialog::open_file(tl!("LUT"), &["cube", "3dl"]), move |app, paths| {
                 let Some(path) = paths.into_iter().next() else { return };
-                if let Err(err) = app.session.execute(&cmd, json!({"path": path, "clip": clip})) {
-                    app.ui.status = err.to_string();
+                match super::custom_tools::add_global_lut(std::path::Path::new(&path)) {
+                    Ok(path) => if let Err(err) = app.session.execute(&cmd, json!({"path": path, "clip": clip})) { app.ui.status = err.to_string(); },
+                    Err(err) => app.ui.status = err,
                 }
             });
             continue;
@@ -325,6 +335,7 @@ fn lut_combo(ui: &mut egui::Ui, app: &mut FilmcraftApp, e: &EffectInstance, para
         let (r, pick) = lut_menu(ui, app, ("lumetri-lut", param), &cur, input, width, &format!("lumetri.{param}"));
         match pick {
             Some(LutPick::Lut(r)) => out.push((cmd, json!({"lut": r}))),
+            Some(LutPick::Path(path)) => out.push((cmd, json!({"path": path}))),
             Some(LutPick::Browse) => out.push((cmd, json!({"browse": true}))),
             None => {}
         }
@@ -339,6 +350,7 @@ pub(crate) enum LutPick {
     Lut(String),
     /// Browse…: pick a .cube / .3dl file.
     Browse,
+    Path(std::path::PathBuf),
 }
 
 /// The LUT combo box for the LUT reference `cur`: None, the built-in input LUTs (`input`) or looks,
@@ -372,6 +384,13 @@ pub(crate) fn lut_menu(
             }
         }
         ui.separator();
+        ui.label(tl!("Global LUT Library"));
+        for path in super::custom_tools::global_luts() {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if ui.selectable_label(false, name.as_ref() as &str).clicked() {
+                pick = Some(LutPick::Path(path));
+            }
+        }
         let b = ui.selectable_label(false, tl!("Browse…"));
         app.auto.add(&format!("{auto_id}.browse"), b.rect, tl!("Browse…"));
         if b.clicked() {

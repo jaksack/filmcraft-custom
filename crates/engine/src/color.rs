@@ -72,6 +72,8 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             has_seq,
             apply_match,
         ),
+        query("lumetri.captureProfile", "Capture Color Grade", r#"{"clip":id?}"#, capture_profile),
+        spec("lumetri.applyProfile", "Apply Saved Color Grade", &[], r#"{"clips":[id]?,"profile":object}"#, has_seq, apply_profile),
         query("lumetri.exportCube", "Export .cube…", r#"{"clip":id?,"path":str,"size":n=33}"#, export_cube),
         spec(
             "lumetri.setSection",
@@ -164,6 +166,104 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     std::fs::write(path, &text).map_err(|e| bad("lut.export", format!("{path}: {e}")))?;
     Ok(json!({"path": path, "bytes": text.len()}))
+}
+
+/// A reusable, editable still grade. Embedded LUT payloads make it independent of the
+/// source project or the original files. Animated values are sampled at the playhead.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GradeProfile {
+    version: u32,
+    effects: Vec<filmcraft_project::EffectInstance>,
+    luts: Vec<ProjectLut>,
+}
+
+fn capture_profile(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "lumetri.captureProfile";
+    let q = s.active_sequence().ok_or_else(|| bad(CMD, "no active sequence"))?;
+    let clip = clip_p(p, "clip").or_else(|| s.state.selection.iter().copied().find(|c| q.find_item(*c).is_some_and(|(tid, it)| q.track(tid).is_some_and(|t| t.kind == TrackKind::Video) && it.effects.iter().any(|e| e.effect == "lumetri")))).ok_or_else(|| bad(CMD, "select a graded video clip"))?;
+    let (tid, it) = q.find_item(clip).ok_or_else(|| bad(CMD, "no such clip"))?;
+    if !q.track(tid).is_some_and(|t| t.kind == TrackKind::Video) {
+        return Err(bad(CMD, "select a video clip"));
+    }
+    let t = it.effect_time_at(s.playhead().clamp(it.start, (it.end() - filmcraft_time::Tick(1)).max(it.start)));
+    let mut effects: Vec<_> = it.effects.iter().filter(|e| e.effect == "lumetri").cloned().collect();
+    if effects.is_empty() { return Err(bad(CMD, "add Color Grading first")); }
+    let mut luts = Vec::new();
+    for e in &mut effects {
+        for param in e.params.values_mut().chain(e.masks.iter_mut().flat_map(|m| m.params_mut())) {
+            param.value = param.value_at(t);
+            param.keyframes.clear();
+            if let ParamValue::Text(r) = &param.value {
+                if let Some(id) = r.strip_prefix("lib:") {
+                    let lut = s.project.luts.iter().find(|l| l.id == id).ok_or_else(|| bad(CMD, "the grade references a missing LUT"))?;
+                    if !luts.iter().any(|l: &ProjectLut| l.id == id) {
+                        let mut lut = lut.clone();
+                        lut.source_path = None;
+                        luts.push(lut);
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_value(GradeProfile { version: 1, effects, luts }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+fn apply_profile(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "lumetri.applyProfile";
+    let mut profile: GradeProfile = serde_json::from_value(p["profile"].clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if profile.version != 1 || profile.effects.is_empty() || profile.effects.len() > 32 || profile.luts.len() > 64
+        || profile.effects.iter().any(|e| e.effect != "lumetri" || e.is_animated() || e.layer.is_some()) {
+        return Err(bad(CMD, "invalid saved grade"));
+    }
+    let q = s.active_sequence().ok_or_else(|| bad(CMD, "no active sequence"))?;
+    let seq = s.state.active_sequence.ok_or_else(|| bad(CMD, "no active sequence"))?;
+    let clips: Vec<ClipId> = match p.get("clips") {
+        Some(v) => serde_json::from_value::<Vec<u64>>(v.clone()).map_err(|e| bad(CMD, e.to_string()))?.into_iter().map(ClipId).collect(),
+        None => s.state.selection.clone(),
+    };
+    let clips: Vec<_> = clips.into_iter().filter(|c| q.find_item(*c).is_some_and(|(tid, _)| q.track(tid).is_some_and(|t| t.kind == TrackKind::Video && !t.locked))).collect();
+    if clips.is_empty() { return Err(bad(CMD, "select an unlocked video clip")); }
+    for lut in &profile.luts {
+        let format = match lut.format.as_str() { "cube" => LutFormat::Cube, "3dl" => LutFormat::ThreeDl, _ => return Err(bad(CMD, "invalid LUT format")) };
+        if lut.text.len() > filmcraft_project::MAX_LUT_TEXT_BYTES { return Err(bad(CMD, "LUT exceeds size limit")); }
+        Lut::parse(&lut.text, Some(format)).map_err(|e| bad(CMD, e.to_string()))?;
+    }
+    s.edit("Apply Saved Color Grade", |pr, _| {
+        let mut refs = std::collections::HashMap::new();
+        for lut in &mut profile.luts {
+            let new = if let Some(existing) = pr.luts.iter().find(|l| l.format == lut.format && l.text == lut.text) {
+                existing.id.clone()
+            } else {
+                let id = format!("lut{}", pr.alloc_id());
+                let mut saved = lut.clone();
+                saved.id = id.clone();
+                saved.source_path = None;
+                pr.luts.push(saved);
+                id
+            };
+            refs.insert(format!("lib:{}", lut.id), format!("lib:{new}"));
+        }
+        for e in &mut profile.effects {
+            for param in e.params.values_mut() {
+                if let ParamValue::Text(r) = &mut param.value {
+                    if r.starts_with("lib:") {
+                        *r = refs.get(r).ok_or_else(|| bad(CMD, "saved grade is missing a LUT"))?.clone();
+                    } else if r.starts_with("builtin:") && filmcraft_render::luts::resolve(Some(pr), r).is_none() {
+                        return Err(bad(CMD, "saved grade references an unavailable built-in LUT"));
+                    }
+                }
+            }
+        }
+        let q = pr.sequence_mut(seq).ok_or_else(|| bad(CMD, "no sequence"))?;
+        for clip in &clips {
+            let (_, it) = q.find_item_mut(*clip).ok_or_else(|| bad(CMD, "no clip"))?;
+            let at = it.effects.iter().position(|e| e.effect == "lumetri").unwrap_or(it.effects.len());
+            it.effects.retain(|e| e.effect != "lumetri");
+            it.effects.splice(at..at, profile.effects.clone());
+        }
+        Ok(())
+    })?;
+    Ok(json!({"clips": clips.iter().map(|c| c.0).collect::<Vec<_>>() }))
 }
 
 /// `lumetri.exportCube`: the grade of a clip's Color Grading (also the result of `lumetri.applyMatch`)

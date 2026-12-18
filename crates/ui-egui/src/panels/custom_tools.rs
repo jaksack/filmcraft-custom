@@ -24,14 +24,14 @@ fn read_lut(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
 /// Validate before copying, reuse identical bytes, never overwrite a different LUT of the same name.
-fn store_lut(dir: &Path, source: &Path) -> Result<bool, String> {
+fn store_lut_path(dir: &Path, source: &Path) -> Result<(PathBuf, bool), String> {
     let format = filmcraft_color::lut::LutFormat::from_path(&source.to_string_lossy()).ok_or("Expected .cube or .3dl")?;
     let content = read_lut(source)?;
     filmcraft_color::lut::Lut::parse(&content, Some(format)).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let ext = format.extension();
-    if entries(dir).iter().any(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext)) && read_lut(p).is_ok_and(|s| s == content)) {
-        return Ok(false);
+    if let Some(existing) = entries(dir).into_iter().find(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext)) && read_lut(p).is_ok_and(|s| s == content)) {
+        return Ok((existing, false));
     }
     let stem = source.file_stem().ok_or("Missing LUT name")?.to_string_lossy();
     for n in 0..10000 {
@@ -44,13 +44,35 @@ fn store_lut(dir: &Path, source: &Path) -> Result<bool, String> {
                     let _ = fs::remove_file(target);
                     return Err(e.to_string());
                 }
-                return Ok(true);
+                return Ok((target, true));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
     }
     Err("Too many LUTs with the same name".into())
+}
+fn store_lut(dir: &Path, source: &Path) -> Result<bool, String> {
+    store_lut_path(dir, source).map(|(_, added)| added)
+}
+pub(crate) fn global_luts() -> Vec<PathBuf> {
+    lut_dir().map(|dir| entries(&dir)).unwrap_or_default()
+}
+pub(crate) fn add_global_lut(path: &Path) -> Result<PathBuf, String> {
+    store_lut_path(&lut_dir()?, path).map(|(path, _)| path)
+}
+fn folder_luts(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = entries(dir);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                paths.extend(entries(&entry.path()));
+                pending.push(entry.path());
+            }
+        }
+    }
+    paths
 }
 fn import_luts(app: &mut FilmcraftApp, paths: Vec<PathBuf>) {
     if paths.is_empty() { app.ui.status = "No supported LUT files found".into(); return; }
@@ -67,43 +89,142 @@ fn import_luts(app: &mut FilmcraftApp, paths: Vec<PathBuf>) {
     }
     app.ui.status = format!("LUT library: {added} imported, {reused} already present, {} failed. {}", errors.len(), errors.join("; "));
 }
-pub fn lut_panel(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
-    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)).id_salt("global-luts"));
-    ui.heading(tl!("LUT Library"));
-    ui.label(tl!("Permanent library shared across projects."));
-    if ui.button(tl!("Import LUTs…")).clicked() {
-        app.pick_ui(FileDialog::open_files(&["cube", "3dl"]), |app, paths| { if !paths.is_empty() { import_luts(app, paths.into_iter().map(PathBuf::from).collect()); } });
-    }
-    if ui.button(tl!("Import folder…")).clicked() {
-        app.pick_ui(FileDialog::Folder { at: None }, |app, paths| {
-            if let Some(path) = paths.first() { import_luts(app, entries(Path::new(path))); }
+/// The library stays visible even when no timeline clip is selected.
+pub(crate) fn lut_library(app: &mut FilmcraftApp, ui: &mut Ui) {
+    egui::CollapsingHeader::new(tl!("Global LUT Library")).default_open(true).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.button(tl!("Import LUTs…"));
+            app.auto.add_response("custom.luts.import", &r, "Import LUTs…");
+            if r.clicked() {
+                app.pick_ui(FileDialog::open_files(&["cube", "3dl"]), |app, paths| {
+                    if !paths.is_empty() { import_luts(app, paths.into_iter().map(PathBuf::from).collect()); }
+                });
+            }
+            let r = ui.button(tl!("Import folder…"));
+            app.auto.add_response("custom.luts.folder", &r, "Import folder…");
+            if r.clicked() {
+                app.pick_ui(FileDialog::Folder { at: None }, |app, paths| {
+                    if let Some(path) = paths.first() { import_luts(app, folder_luts(Path::new(path))); }
+                });
+            }
         });
-    }
-    let Ok(dir) = lut_dir() else { ui.label("No application data directory"); return; };
-    let clips: Vec<_> = app.session.active_sequence().map(|seq| app.session.state.selection.iter().copied()
-        .filter(|c| seq.find_item(*c).is_some_and(|(tid, _)| seq.track(tid).is_some_and(|t| t.kind == filmcraft_project::TrackKind::Video)))
-        .collect()).unwrap_or_default();
-    ui.label(format!("{} selected video clip(s)", clips.len()));
-    let mode = egui::Id::new("global-luts-input");
-    let mut input = ui.data(|d| d.get_temp::<bool>(mode)).unwrap_or(false);
-    if ui.checkbox(&mut input, tl!("Use as technical input LUT")).changed() { ui.data_mut(|d| d.insert_temp(mode, input)); }
-    let cmd = if input { "lumetri.setInputLut" } else { "lumetri.setLook" };
-    let mut picked = None;
-    if ui.add_enabled(!clips.is_empty(), egui::Button::new(tl!("Clear LUT"))).clicked() { picked = Some(None); }
-    ui.separator();
-    egui::ScrollArea::vertical().show(&mut ui, |ui| {
-        for p in entries(&dir) {
-            let name = p.file_stem().unwrap_or_default().to_string_lossy();
-            if ui.add_enabled(!clips.is_empty(), egui::Button::new(name.as_ref() as &str)).clicked() { picked = Some(Some(p.clone())); }
+        let clips: Vec<_> = app.session.active_sequence().map(|seq| app.session.state.selection.iter().copied()
+            .filter(|c| seq.find_item(*c).is_some_and(|(tid, _)| seq.track(tid).is_some_and(|t| t.kind == filmcraft_project::TrackKind::Video && !t.locked)))
+            .collect()).unwrap_or_default();
+        ui.label(format!("{} selected video clip(s)", clips.len()));
+        let mode = egui::Id::new("global-luts-input");
+        let mut input = ui.data(|d| d.get_temp::<bool>(mode)).unwrap_or(false);
+        if ui.checkbox(&mut input, tl!("Use as technical input LUT")).changed() { ui.data_mut(|d| d.insert_temp(mode, input)); }
+        let cmd = if input { "lumetri.setInputLut" } else { "lumetri.setLook" };
+        let mut picked = None;
+        if ui.add_enabled(!clips.is_empty(), egui::Button::new(tl!("Clear LUT"))).clicked() { picked = Some(None); }
+        let search_id = egui::Id::new("global-luts-search");
+        let mut search = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut search).hint_text(tl!("Search LUTs")));
+        ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
+        egui::ScrollArea::vertical().id_salt("global-luts-list").max_height(150.0).show(ui, |ui| {
+            for p in global_luts() {
+                let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                if !name.to_lowercase().contains(&search.to_lowercase()) { continue; }
+                let r = ui.add_enabled(!clips.is_empty(), egui::Button::new(name.as_ref() as &str));
+                app.auto.add_response(&format!("custom.luts.apply.{}", name), &r, name.as_ref());
+                if r.clicked() { picked = Some(Some(p.clone())); }
+            }
+        });
+        if let Some(pick) = picked {
+            let result = app.session.edit_group("Apply Library LUT", |s| {
+                for clip in &clips {
+                    let params = match &pick { Some(p) => json!({"clip":clip.0,"path":p.to_string_lossy()}), None => json!({"clip":clip.0,"lut":""}) };
+                    s.execute(cmd, params)?;
+                }
+                Ok(())
+            });
+            app.ui.status = result.map(|()| "LUT updated".into()).unwrap_or_else(|e| e.to_string());
         }
     });
-    if let Some(pick) = picked {
-        for clip in clips {
-            let params = match &pick { Some(p) => json!({"clip":clip.0,"path":p.to_string_lossy()}), None => json!({"clip":clip.0,"lut":""}) };
-            if let Err(e) = app.session.execute(cmd, params) { app.ui.status = e.to_string(); break; }
-        }
-    }
 }
+
+fn grade_dir() -> Result<PathBuf, String> { Ok(root()?.join("Saved Looks")) }
+fn valid_grade_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 80 && name.chars().all(|c| c.is_alphanumeric() || " _-".contains(c))
+}
+const MAX_GRADE_BYTES: u64 = 64 * 1024 * 1024;
+fn save_grade(dir: &Path, name: &str, profile: &Value) -> Result<(), String> {
+    if !valid_grade_name(name) { return Err("Use a name of up to 80 letters, numbers, spaces, dashes or underscores".into()); }
+    let bytes = serde_json::to_vec(profile).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_GRADE_BYTES { return Err("Saved look exceeds size limit".into()); }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.json", name.trim()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("Could not save look (choose a unique name): {e}"))?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+pub(crate) fn saved_grades(app: &mut FilmcraftApp, ui: &mut Ui, clip: Option<filmcraft_project::ClipId>) {
+    ui.collapsing(tl!("Saved Looks"), |ui| {
+        ui.label(tl!("Save the current grade, including its LUTs and editable adjustments. Shared across projects."));
+        let Ok(dir) = grade_dir() else { ui.label(tl!("No application data directory")); return; };
+        let id = egui::Id::new("saved-look-name");
+        let mut name = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+        let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tl!("Look name")));
+        app.auto.add_response("custom.looks.name", &r, "Look name");
+        ui.data_mut(|d| d.insert_temp(id, name.clone()));
+        let r = ui.add_enabled(clip.is_some() && valid_grade_name(&name), egui::Button::new(tl!("Save current grade")));
+        app.auto.add_response("custom.looks.save", &r, "Save current grade");
+        if r.clicked() && let Some(clip) = clip {
+            let result = app.session.execute("lumetri.captureProfile", json!({"clip":clip.0})).map_err(|e| e.to_string())
+                .and_then(|profile| save_grade(&dir, &name, &profile));
+            app.ui.status = result.map(|()| format!("Saved look: {}", name.trim())).unwrap_or_else(|e| e);
+        }
+        let r = ui.add_enabled(clip.is_some() && valid_grade_name(&name), egui::Button::new(tl!("Create color-only LUT (.cube)")));
+        app.auto.add_response("custom.looks.bake", &r, "Create color-only LUT (.cube)");
+        if r.clicked() && let Some(clip) = clip {
+            let result = (|| -> Result<String, String> {
+                let dir = lut_dir()?;
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+                let staging = dir.join(format!(".create-{nonce}"));
+                fs::create_dir(&staging).map_err(|e| e.to_string())?;
+                let source = staging.join(format!("{}.cube", name.trim()));
+                let result = (|| -> Result<String, String> {
+                    let info = app.session.execute("lumetri.exportCube", json!({"clip":clip.0,"path":source})).map_err(|e| e.to_string())?;
+                    let (path, added) = store_lut_path(&dir, &source)?;
+                    let omitted = info["leftOut"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                    Ok(format!("{} {}{}", if added { "Created LUT:" } else { "Identical LUT already exists:" }, path.file_stem().unwrap_or_default().to_string_lossy(),
+                        if omitted.is_empty() { String::new() } else { format!(" (not baked: {omitted})") }))
+                })();
+                let _ = fs::remove_dir_all(staging);
+                result
+            })();
+            app.ui.status = result.unwrap_or_else(|e| e);
+        }
+        ui.label(tl!("Saved Looks keep every editable grade control at the playhead. A .cube contains color only, not spatial effects."));
+        let mut paths: Vec<_> = fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.path().extension().is_some_and(|e| e == "json"))
+            .map(|e| e.path()).collect();
+        paths.sort();
+        egui::ScrollArea::vertical().id_salt("saved-look-list").max_height(120.0).show(ui, |ui| {
+            for path in paths {
+                let label = path.file_stem().unwrap_or_default().to_string_lossy();
+                let r = ui.add_enabled(clip.is_some(), egui::Button::new(label.as_ref() as &str));
+                app.auto.add_response(&format!("custom.looks.apply.{label}"), &r, label.as_ref());
+                if r.clicked() {
+                    let result = (|| -> Result<(), String> {
+                        if fs::metadata(&path).map_err(|e| e.to_string())?.len() > MAX_GRADE_BYTES { return Err("Saved look exceeds size limit".into()); }
+                        let profile: Value = serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                        app.session.execute("lumetri.applyProfile", json!({"profile":profile})).map_err(|e| e.to_string())?;
+                        Ok(())
+                    })();
+                    app.ui.status = result.map(|()| format!("Applied saved look: {label}")).unwrap_or_else(|e| e);
+                }
+            }
+        });
+    });
+}
+
 fn profile_dir() -> Result<PathBuf, String> { Ok(root()?.join("Caption Profiles")) }
 fn profile_params(style: &filmcraft_project::CaptionStyle, track: u64) -> Value {
     json!({"track":track,"font":style.font,"fontStyle":style.font_style,"size":style.size,

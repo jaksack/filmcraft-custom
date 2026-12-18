@@ -152,7 +152,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect)
         PanelKind::EffectControls => effect_controls::show(app, ui, rect),
         PanelKind::AudioMeters => meters::show(app, ui, rect),
         PanelKind::LumetriColor => lumetri::show(app, ui, rect),
-        PanelKind::LutLibrary => custom_tools::lut_panel(app, ui, rect),
+        PanelKind::LutLibrary => lumetri::show(app, ui, rect),
         PanelKind::MediaConverter => custom_tools::converter_panel(app, ui, rect),
         PanelKind::UfcHudStudio => ufc_hud_studio::show(app, ui, rect),
         PanelKind::Properties if graphics::graphic_selected(app) => graphics::properties(app, ui, rect),
