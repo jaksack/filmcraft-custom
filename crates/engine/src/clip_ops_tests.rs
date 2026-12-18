@@ -1592,3 +1592,46 @@ fn edit_settings_snapshot_and_locked_destination_are_safe() {
     s.execute("edit.clearEditSettings", json!({})).unwrap();
     assert!(!s.is_enabled("edit.pasteEditSettings"));
 }
+
+#[test]
+fn edit_settings_actual_adjustment_layers_can_copy_and_paste_single_or_grouped() {
+    let mut s = demo();
+    let item = s.execute("file.newAdjustmentLayer", json!({"seconds":3})).unwrap()["item"].as_u64().unwrap();
+    let result = s.execute("timeline.place", json!({"items":[item,item,item],"track":"new","seconds":0})).unwrap();
+    let ids: Vec<u64> = result["clips"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+    let source = ids[1];
+    assert!(matches!(s.project.item(ItemId(item)).unwrap().kind, ItemKind::AdjustmentLayer { .. }));
+    s.execute("lumetri.setLook", json!({"clip":source,"lut":"builtin:look-monochrome"})).unwrap();
+    s.execute("effects.setParam", json!({"clip":source,"effect":"lumetri","param":"temperature","value":24.0})).unwrap();
+    s.execute("effects.setParam", json!({"clip":source,"effect":"opacity","param":"opacity","value":61.0})).unwrap();
+
+    // A standalone adjustment layer uses the same clipboard, including editable grading.
+    select(&mut s, &[source]);
+    assert!(s.is_enabled("edit.copyEditSettings"));
+    s.execute("edit.copyEditSettings", json!({})).unwrap();
+    select(&mut s, &[ids[0]]);
+    assert!(s.is_enabled("edit.pasteEditSettings"));
+    assert_eq!(s.execute("edit.pasteEditSettings", json!({})).unwrap()["changed"], 1);
+    assert_eq!(clip(&s, ids[0]).effects, clip(&s, source).effects);
+    s.execute("edit.undo", json!({})).unwrap();
+
+    // Multiple unrelated layers are still an ambiguous copy source.
+    select(&mut s, &ids);
+    assert!(!s.is_enabled("edit.copyEditSettings"));
+    assert!(s.execute("edit.copyEditSettings", json!({})).is_err());
+    s.execute("clip.group", json!({})).unwrap();
+    select(&mut s, &[source]);
+    assert_eq!(s.grouped_edit_settings_source(), Some(ClipId(source)));
+    assert!(s.is_enabled("edit.copyEditSettings"));
+    s.execute("edit.copyEditSettings", json!({})).unwrap();
+    let before: Vec<_> = ids.iter().map(|id| clip(&s, *id)).collect();
+    assert_eq!(s.execute("edit.pasteEditSettings", json!({})).unwrap()["changed"], 2);
+    for old in &before {
+        let new = clip(&s, old.id.0);
+        assert_eq!(new.effects, before[1].effects);
+        assert_eq!((new.item, new.start, new.duration, new.group), (old.item, old.start, old.duration, old.group));
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(ids.iter().map(|id| clip(&s, *id)).collect::<Vec<_>>(), before);
+}

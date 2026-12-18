@@ -540,8 +540,13 @@ fn start_drag(
             let sel = &app.session.state.selection;
             if mods.shift {
                 let _ = app.session.execute("timeline.select", json!({"clips": [clip.0], "toggle": true, "linked": !mods.alt}));
-            } else if !sel.contains(&clip) || (mods.alt && resp.clicked()) {
+            } else if !sel.contains(&clip)
+                || (mods.alt && resp.clicked())
+                || (resp.clicked() && app.session.grouped_edit_settings_source().is_some_and(|source| source != clip))
+            {
                 // Alt-click isolates one side; Alt-drag keeps the selected group to copy.
+                // Clicking an already-selected HUD/adjustment group member puts it first
+                // for Copy Edit Settings but still selects the entire group.
                 let _ = app.session.execute("timeline.select", json!({"clips": [clip.0], "linked": !mods.alt}));
             }
             if resp.drag_started() {
@@ -1400,7 +1405,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                 let edge = if e == filmcraft_edit::Edge::In { "in" } else { "out" };
                 let _ = app.session.execute("trim.selectEditPoint", json!({"clip": clip.0, "edge": edge, "kind": kind}));
             }
-        } else if !app.session.state.selection.contains(&clip) {
+        } else if !app.session.state.selection.contains(&clip)
+            || app.session.grouped_edit_settings_source().is_some_and(|source| source != clip)
+        {
+            // The context menu should copy from the member actually right-clicked.
             let _ = app.session.execute("timeline.select", json!({"clips": [clip.0]}));
         }
     }

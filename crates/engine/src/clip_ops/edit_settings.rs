@@ -21,6 +21,13 @@ impl Session {
     pub fn copied_edit_settings_name(&self) -> Option<&str> {
         self.state.edit_settings_clipboard.as_ref().filter(|c| c.epoch == self.document_epoch)?.clips.first().map(|(_, i)| i.name.as_str())
     }
+
+    /// In a selection consisting of a single video-only group, the clicked member is the
+    /// first selected clip. This lets the timeline make another member the source without
+    /// ungrouping the clips or changing which clips are selected for moving or pasting.
+    pub fn grouped_edit_settings_source(&self) -> Option<ClipId> {
+        grouped_video_source(self, &self.state.selection)
+    }
 }
 
 fn clipboard(s: &Session) -> std::result::Result<&EditSettingsClipboard, String> {
@@ -35,8 +42,33 @@ fn supported(s: &Session, i: &TrackItem) -> bool {
             .is_some_and(|item| matches!(item.kind, ItemKind::Media(_) | ItemKind::Subclip { .. } | ItemKind::Sequence(_) | ItemKind::AdjustmentLayer { .. }))
 }
 
+/// A deliberately narrow exception to the single-source rule: HUD exports and grouped
+/// adjustment layers are video-only. A selection spanning unrelated groups, or containing
+/// audio, still follows the original linked-source validation.
+fn grouped_video_source(s: &Session, selection: &[ClipId]) -> Option<ClipId> {
+    if selection.len() < 2 {
+        return None;
+    }
+    let q = s.active_sequence()?;
+    let first = *selection.first()?;
+    let group = q.find_item(first)?.1.group?;
+    selection
+        .iter()
+        .all(|id| {
+            q.find_item(*id)
+                .is_some_and(|(tid, it)| it.group == Some(group) && q.track(tid).is_some_and(|t| t.kind == TrackKind::Video) && supported(s, it))
+        })
+        .then_some(first)
+}
+
 fn sources<'a>(s: &'a Session, selection: &[ClipId]) -> std::result::Result<Vec<(TrackKind, &'a TrackItem)>, String> {
     let q = s.active_sequence().ok_or("No sequence is open")?;
+    // Clicking a member puts it first in the selection; the other members are destinations,
+    // not additional sources. Keep their group unchanged and copy just the chosen effect stack.
+    if let Some(anchor) = grouped_video_source(s, selection) {
+        let (_, source) = q.find_item(anchor).ok_or("The selected clip no longer exists")?;
+        return Ok(vec![(TrackKind::Video, source)]);
+    }
     // Track order, video first, then audio. A linked picture/sound selection is one source.
     let clips: Vec<_> = q
         .video_tracks

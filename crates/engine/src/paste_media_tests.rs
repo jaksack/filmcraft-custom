@@ -203,3 +203,70 @@ fn hud_sections_keep_native_rates_and_move_as_one_overlay() {
     assert_eq!(clips(&s), before);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Actual Studio handoff sections are grouped and have distinct native frame rates. Edit the
+/// middle member, then copy and paste without ungrouping, replacing source media, or changing
+/// the original intro/hold/exit timing.
+#[test]
+fn edit_settings_hud_group_copies_clicked_section_and_preserves_media() {
+    let dir = tmp_dir("hud-edit-settings");
+    let mut s = demo();
+    for part in ["intro", "exit"] {
+        for i in 0..30 {
+            write_png(&dir.join(format!("{part}_{i:06}.png")));
+        }
+    }
+    for i in 0..3 {
+        write_png(&dir.join(format!("hold_{i:06}.png")));
+    }
+    let at = s.playhead();
+    let placed = s.execute("custom.addHud", json!({"time":at.0,"sections":[
+        {"path":dir.join("intro_000000.png"),"fps":30},
+        {"path":dir.join("hold_000000.png"),"fps":1},
+        {"path":dir.join("exit_000000.png"),"fps":30}
+    ]})).unwrap();
+    let ids = pasted(&placed);
+    let src = ClipId(ids[1]);
+    s.execute("effects.setParam", json!({"clip":src.0,"effect":"motion","param":"scale","value":67.0})).unwrap();
+    s.execute("effects.setParam", json!({"clip":src.0,"effect":"opacity","param":"opacity","value":78.0})).unwrap();
+    s.execute("lumetri.setLook", json!({"clip":src.0,"lut":"builtin:look-monochrome"})).unwrap();
+
+    let snapshot = |s: &Session| {
+        let q = s.active_sequence().unwrap();
+        ids.iter().map(|id| q.find_item(ClipId(*id)).unwrap().1.clone()).collect::<Vec<_>>()
+    };
+    let before = snapshot(&s);
+    s.execute("timeline.select", json!({"clips":[src.0]})).unwrap();
+    assert_eq!(s.state.selection.len(), 3, "clicking the hold still selects the full HUD");
+    assert_eq!(s.grouped_edit_settings_source(), Some(src));
+    assert!(s.is_enabled("edit.copyEditSettings"));
+    assert_eq!(s.execute("edit.copyEditSettings", json!({})).unwrap()["clips"], 1);
+    assert_eq!(s.copied_edit_settings_name(), Some(before[1].name.as_str()));
+    assert_eq!(snapshot(&s), before, "copying does not change edits");
+    assert!(s.is_enabled("edit.pasteEditSettings"));
+
+    // All selected siblings are targets; the chosen source is never replaced.
+    let undo = s.history.undo.len();
+    let pasted = s.execute("edit.pasteEditSettings", json!({})).unwrap();
+    assert_eq!(pasted["changed"], 2);
+    let after = snapshot(&s);
+    for (previous, updated) in before.iter().zip(&after) {
+        assert_eq!(
+            (updated.id, updated.item, updated.start, updated.duration, updated.source_in, updated.group),
+            (previous.id, previous.item, previous.start, previous.duration, previous.source_in, previous.group),
+        );
+        assert_eq!(updated.effects, before[1].effects);
+    }
+    assert_eq!(before[1], after[1]);
+    assert_eq!(s.history.undo.len(), undo + 1);
+    assert_eq!(s.undo().as_deref(), Some("Paste Edit Settings"));
+    assert_eq!(snapshot(&s), before);
+
+    // Alt-click/explicit individual selection can target just one sibling.
+    s.execute("timeline.select", json!({"clips":[ids[2]],"linked":false})).unwrap();
+    assert_eq!(s.execute("edit.pasteEditSettings", json!({})).unwrap()["changed"], 1);
+    let single = snapshot(&s);
+    assert_eq!(single[0], before[0], "other sections were not selected");
+    assert_eq!(single[2].effects, before[1].effects);
+    let _ = std::fs::remove_dir_all(dir);
+}

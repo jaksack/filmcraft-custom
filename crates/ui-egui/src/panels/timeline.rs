@@ -304,6 +304,8 @@ fn edit_settings_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect) {
             r.on_disabled_hover_text(why)
         } else if cmd == "edit.pasteEditSettings" {
             r.on_hover_text(tlf!("Replace the selected clips' edit settings with those from {name}", name = copied.as_deref().unwrap_or_default()))
+        } else if app.session.grouped_edit_settings_source().is_some() {
+            r.on_hover_text(tl!("Copy edit settings from the clicked member of this group. Paste applies them to the other selected members. Alt-click to select just one clip."))
         } else {
             r.on_hover_text(tl!("Copy the selected clip's visual and audio edits without copying its media"))
         };

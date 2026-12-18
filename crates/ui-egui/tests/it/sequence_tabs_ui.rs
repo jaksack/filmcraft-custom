@@ -135,3 +135,53 @@ fn edit_settings_timeline_copy_prompt_and_paste() {
     d.exec("edit.undo", json!({}));
     assert_eq!(d.v1(2), b);
 }
+
+/// HUD/adjustment groups remain selected when another member is clicked. The copy button must
+/// read the clicked member, and Paste must update the other selected members without ungrouping.
+#[test]
+fn edit_settings_timeline_copy_prompt_and_paste_grouped_adjustment_layers() {
+    let mut d = Driver::new();
+    // V2 is in view in the demo workspace, and its existing overlay begins at six seconds.
+    let item = d.exec("file.newAdjustmentLayer", json!({"seconds":2}))["item"].as_u64().unwrap();
+    let r = d.exec("timeline.place", json!({"items":[item,item,item],"track":"V2","seconds":0}));
+    let ids: Vec<u64> = r["clips"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+    d.exec("effects.setParam", json!({"clip":ids[1],"effect":"opacity","param":"opacity","value":63.0}));
+    d.exec("timeline.select", json!({"clips":ids}));
+    d.exec("clip.group", json!({}));
+    d.frames(3);
+
+    d.click(&format!("timeline.clip.{}", ids[1]));
+    assert_eq!(d.app().session.state.selection.len(), 3);
+    assert_eq!(d.app().session.grouped_edit_settings_source().map(|c| c.0), Some(ids[1]));
+    assert_eq!(d.find_element("timeline.edit.copyEditSettings").unwrap()["enabled"], true);
+    d.click("timeline.edit.copyEditSettings");
+    assert_eq!(d.find_element("timeline.edit.pasteEditSettings").unwrap()["enabled"], true);
+
+    let read = |d: &mut Driver, id: u64| {
+        let q = d.app().session.active_sequence().unwrap();
+        q.find_item(filmcraft_engine::project::ClipId(id)).unwrap().1.clone()
+    };
+    let before: Vec<_> = ids.iter().map(|id| read(&mut d, *id)).collect();
+    assert_ne!(before[0].effects, before[1].effects, "no edits applied before confirming paste");
+    d.click("timeline.edit.pasteEditSettings");
+    for old in &before {
+        let updated = read(&mut d, old.id.0);
+        assert_eq!(updated.effects, before[1].effects);
+        assert_eq!((updated.item, updated.start, updated.duration, updated.group), (old.item, old.start, old.duration, old.group));
+    }
+    d.exec("edit.undo", json!({}));
+    assert_eq!(read(&mut d, ids[0]), before[0]);
+
+    // Right-click another already-selected member: that member becomes the next copy source.
+    d.ok("ui.click", json!({"id":format!("timeline.clip.{}", ids[2]),"button":"right"}));
+    d.frames(3);
+    assert_eq!(d.app().session.grouped_edit_settings_source().map(|c| c.0), Some(ids[2]));
+    assert!(d.has("timeline.clipMenu.edit.copyEditSettings"));
+    assert!(d.app().session.is_enabled("edit.copyEditSettings"));
+    d.click("timeline.clipMenu.edit.copyEditSettings");
+    assert_eq!(d.app().session.state.selection.len(), 3);
+    assert_eq!(d.app().session.grouped_edit_settings_source().map(|c| c.0), Some(ids[2]));
+    d.click("timeline.edit.pasteEditSettings");
+    assert_eq!(read(&mut d, ids[1]).effects, before[2].effects, "right-click copied the third member, not the previously clicked second");
+}
