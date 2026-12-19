@@ -1473,10 +1473,21 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                         "clip.link" if linked => tl!("Unlink"),
                         _ => crate::i18n::t(label),
                     };
-                    let r = ui.add_enabled(!sel.is_empty() && app.session.is_enabled(cmd), egui::Button::new(label));
+                    let enabled = if cmd == "clip.renameGroup" {
+                        ctx.data(|d| d.get_temp::<ClipId>(menu_clip_id))
+                            .is_some_and(|clip| filmcraft_engine::clip_groups::source_group(&app.session, clip).is_some())
+                    } else {
+                        !sel.is_empty() && app.session.is_enabled(cmd)
+                    };
+                    let r = ui.add_enabled(enabled, egui::Button::new(label));
                     app.auto.add(&format!("timeline.clipMenu.{cmd}"), r.rect, label);
                     if r.clicked() {
-                        match crate::menus::invoke(app, &ctx, cmd, json!({})) {
+                        let params = if matches!(cmd, "clip.sendToGroup" | "clip.renameGroup") {
+                            ctx.data(|d| d.get_temp::<ClipId>(menu_clip_id)).map_or_else(|| json!({}), |clip| json!({"clip":clip.0}))
+                        } else {
+                            json!({})
+                        };
+                        match crate::menus::invoke(app, &ctx, cmd, params) {
                             // Unlink (#220): the clips were selected together because they were linked;
                             // keep only the one right-clicked, so it can be dragged away from the others
                             Ok(v) if cmd == "clip.link" && v["linked"] == json!(false) => {

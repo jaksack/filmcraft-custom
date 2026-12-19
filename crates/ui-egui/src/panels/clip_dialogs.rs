@@ -57,6 +57,9 @@ fn meta(command: &str) -> Option<(&'static str, &'static str)> {
         "edit.removeAttributes" => (tl!("Remove Attributes"), "removeAttributes"),
         "file.newOfflineFile" => (tl!("New Offline File"), "offlineFile"),
         "clip.nest" => (tl!("Nested Sequence Name"), "nest"),
+        "clip.group" => (tl!("Name the Group"), "group"),
+        "clip.renameGroup" => (tl!("Rename Group"), "renameGroup"),
+        "clip.sendToGroup" => (tl!("Send to Group"), "sendToGroup"),
         "clip.makeSubclip" => (tl!("Make Subclip"), "makeSubclip"),
         "clip.editSubclip" => (tl!("Edit Subclip"), "editSubclip"),
         "clip.audioChannels" => (tl!("Modify Clip: Audio Channels"), "audioChannels"),
@@ -120,7 +123,11 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         return params.get("path").and_then(Value::as_str).map(str::to_string).and_then(|path| ask_before_open(app, &path));
     }
     let empty = params.as_object().is_none_or(|m| m.is_empty());
-    if !empty {
+    // The context menu passes the actual right-clicked clip (group selection may
+    // contain many other clips). A destination/name is supplied only on confirmation.
+    let picked = matches!(id, "clip.sendToGroup" | "clip.renameGroup")
+        && params.as_object().is_some_and(|m| m.len() == 1 && m.get("clip").and_then(Value::as_u64).is_some());
+    if !empty && !picked {
         return None;
     }
     // One project is open at a time, so Close All Projects is Close Project: it asks the same "save
@@ -141,12 +148,34 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         app.ui.status = e.clone();
         return Some(Err(e));
     }
-    if let Err(e) = filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session)) {
+    let enabled = if picked && id == "clip.renameGroup" {
+        if params["clip"].as_u64().and_then(|c| filmcraft_engine::clip_groups::source_group(&app.session, filmcraft_project::ClipId(c))).is_some() {
+            Ok(())
+        } else {
+            Err(tl!("Select a grouped clip").to_string())
+        }
+    } else {
+        filmcraft_engine::find_command(id).map_or(Ok(()), |c| (c.enabled)(&app.session))
+    };
+    if let Err(e) = enabled {
         app.ui.status = e.clone();
         return Some(Err(e));
     }
-    let (params, info) = defaults(app, id);
-    app.ui.clip_dialog = Some(ClipDialogDraft { command: id.into(), params, info, error: String::new() });
+    let (mut draft, mut info) = defaults(app, id);
+    if picked {
+        draft["clip"] = params["clip"].clone();
+        if id == "clip.renameGroup" {
+            draft["name"] = json!(params["clip"].as_u64()
+                .and_then(|c| filmcraft_engine::clip_groups::source_group(&app.session, filmcraft_project::ClipId(c)))
+                .and_then(|g| filmcraft_engine::clip_groups::choices(&app.session).into_iter().find(|(id, _)| *id == g))
+                .map(|(_, name)| name).unwrap_or_default());
+        }
+    }
+    if matches!(id, "clip.group" | "clip.renameGroup" | "clip.sendToGroup") {
+        info["project"] = json!(app.session.document_epoch);
+        info["sequence"] = json!(app.session.state.active_sequence.map(|i| i.0));
+    }
+    app.ui.clip_dialog = Some(ClipDialogDraft { command: id.into(), params: draft, info, error: String::new() });
     Some(Ok(json!({"dialog": meta(id).map(|m| m.1)})))
 }
 
@@ -224,6 +253,15 @@ fn defaults(app: &FilmcraftApp, id: &str) -> (Value, Value) {
             )
         }
         "clip.nest" => (json!({"name": filmcraft_engine::commands::next_nested_name(s)}), Value::Null),
+        "clip.group" => (json!({"name": filmcraft_engine::clip_groups::next_name(s), "clips": s.state.selection.iter().map(|c| c.0).collect::<Vec<_>>()}), json!({})),
+        "clip.sendToGroup" => (json!({"clip":s.state.selection.first().map(|c| c.0)}), json!({})),
+        "clip.renameGroup" => {
+            let clip = s.state.selection.first().copied();
+            let name = clip.and_then(|c| filmcraft_engine::clip_groups::source_group(s, c))
+                .and_then(|g| filmcraft_engine::clip_groups::choices(s).into_iter().find(|(id, _)| *id == g))
+                .map(|(_, n)| n).unwrap_or_default();
+            (json!({"clip":clip.map(|c| c.0),"name":name}), json!({}))
+        }
         "clip.rename" => (rename_target(app).unwrap_or(Value::Null), Value::Null),
         "clip.makeSubclip" => {
             let d = filmcraft_engine::clip_ops::subclip_defaults(s, &json!({})).unwrap_or_else(|| json!({}));
@@ -384,6 +422,12 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         app.ui.clip_dialog = None;
         return;
     }
+    if matches!(d.command.as_str(), "clip.group" | "clip.renameGroup" | "clip.sendToGroup")
+        && d.info["sequence"] != json!(app.session.state.active_sequence.map(|i| i.0))
+    {
+        app.ui.clip_dialog = None;
+        return;
+    }
     let mut elems: Elems = Vec::new();
     let mut action: Option<&'static str> = None;
     let project_name = app.session.project.name.clone();
@@ -455,6 +499,41 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 });
                 text(ui, &mut elems, pre, p, "timecode", tl!("Media Start:"), 120.0);
                 number(ui, &mut elems, pre, p, "seconds", tl!("Duration:"), NumberOptions { range: 0.05..=86_400.0, suffix: " s" });
+            }
+            "clip.group" | "clip.renameGroup" => {
+                let mut v = p["name"].as_str().unwrap_or_default().to_string();
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Name:"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut v).desired_width(240.0).id(egui::Id::unique("group-name")));
+                    push(&mut elems, format!("{pre}.name"), &r, "Name:");
+                    if r.changed() {
+                        p["name"] = json!(v);
+                    }
+                    let first = egui::Id::unique("group-name-focused");
+                    if !ui.data(|d| d.get_temp::<bool>(first).unwrap_or(false)) {
+                        ui.data_mut(|d| d.insert_temp(first, true));
+                        r.request_focus();
+                    }
+                });
+                valid = p["name"].as_str().is_some_and(|n| !n.trim().is_empty());
+            }
+            "clip.sendToGroup" => {
+                let current = p["clip"].as_u64().and_then(|c| filmcraft_engine::clip_groups::source_group(&app.session, filmcraft_project::ClipId(c)));
+                let groups: Vec<_> = filmcraft_engine::clip_groups::choices(&app.session).into_iter().filter(|(id, _)| Some(*id) != current).collect();
+                ui.label(tl!("Choose the destination group:"));
+                if groups.is_empty() {
+                    ui.label(tl!("No other groups in this sequence."));
+                }
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for (id, name) in &groups {
+                        let r = ui.button(name.as_str());
+                        push(&mut elems, format!("{pre}.group.{id}"), &r, name.clone());
+                        if r.clicked() {
+                            p["group"] = json!(id);
+                            action = Some("ok");
+                        }
+                    }
+                });
             }
             "clip.nest" => {
                 // the name is ready to type over, and Enter accepts it
@@ -696,10 +775,12 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             if r.clicked() {
                 action = Some("cancel");
             }
-            let r = ui.add_enabled(valid, egui::Button::new(tl!("OK")));
-            push(&mut elems, format!("{pre}.ok"), &r, "OK");
-            if r.clicked() {
-                action = Some("ok");
+            if d.command != "clip.sendToGroup" {
+                let r = ui.add_enabled(valid, egui::Button::new(tl!("OK")));
+                push(&mut elems, format!("{pre}.ok"), &r, "OK");
+                if r.clicked() {
+                    action = Some("ok");
+                }
             }
         });
     });
@@ -711,7 +792,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
     if action.is_none()
         && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.pointer.any_down())
-        && !matches!(d.command.as_str(), "file.closeProject" | "app.quit" | "file.open")
+        && !matches!(d.command.as_str(), "file.closeProject" | "app.quit" | "file.open" | "clip.sendToGroup")
     {
         action = Some("ok");
     }
@@ -719,6 +800,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         ctx.data_mut(|d| {
             d.remove::<bool>(egui::Id::unique("nest-name-focused"));
             d.remove::<bool>(egui::Id::unique("rename-name-focused"));
+            d.remove::<bool>(egui::Id::unique("group-name-focused"));
         });
     }
     match action {

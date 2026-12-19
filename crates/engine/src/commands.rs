@@ -2618,19 +2618,7 @@ fn build() -> Vec<CommandSpec> {
             })?;
             Ok(json!({"linked": !linked}))
         }),
-        cmd!("clip.group", "Group", ["Clip"], Some("Cmd+G"), "{}", has_selection, |s, _| {
-            let sel = s.state.selection.clone();
-            s.edit_sequence("Group", |q, ctx, _| {
-                let g = ctx.alloc();
-                for c in &sel {
-                    if let Some((_, i)) = q.find_item_mut(*c) {
-                        i.group = Some(g);
-                    }
-                }
-                Ok(())
-            })?;
-            Ok(Value::Null)
-        }),
+        cmd!("clip.group", "Group", ["Clip"], Some("Cmd+G"), r#"{"name":str?,"clips":[id]?}"#, has_selection, crate::clip_groups::group),
         cmd!("clip.ungroup", "Ungroup", ["Clip"], Some("Cmd+Shift+G"), "{}", has_selection, |s, _| {
             let sel = s.state.selection.clone();
             s.edit_sequence("Ungroup", |q, _, _| {
@@ -2643,6 +2631,9 @@ fn build() -> Vec<CommandSpec> {
             })?;
             Ok(Value::Null)
         }),
+        cmd!("clip.sendToGroup", "Send to Group…", ["Clip"], None, r#"{"clip":id?,"group":id?,"linked":bool?}"#, crate::clip_groups::can_send, crate::clip_groups::send),
+        cmd!("clip.renameGroup", "Rename Group…", ["Clip"], None, r#"{"clip":id?,"name":str?}"#, crate::clip_groups::can_rename, crate::clip_groups::rename),
+        query!("clip.groups", "List Timeline Groups", "{}", |s, _| Ok(json!(crate::clip_groups::choices(s).into_iter().map(|(id, name)| json!({"id":id,"name":name})).collect::<Vec<_>>()))),
         cmd!("clip.scaleToFrameSize", "Scale to Frame Size", ["Clip", "Video Options"], None, "{}", has_selection, |s, _| {
             let sel = s.state.selection.clone();
             s.edit_sequence("Scale to Frame Size", |q, _, _| {

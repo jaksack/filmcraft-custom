@@ -852,3 +852,33 @@ fn a_dropped_project_file_opens_and_asks_about_unsaved_changes() {
     d.click("openProject.dontSave");
     assert!(d.path().is_some_and(|p| p.ends_with("B.FCPROJ")));
 }
+
+#[test]
+fn named_groups_timeline_dialogs_create_and_send() {
+    let mut d = Driver::demo();
+    let item = d.item_named("Ocean_Sunset.mp4");
+    d.exec("file.newSequence", json!({"name":"Groups","video":1,"audio":1}));
+    let duration = d.app().session.sequence_rate().tick_of(24).0;
+    for frame in [0, 24, 48] {
+        d.exec("timeline.place", json!({"item":item,"track":"V1","audio":false,"frame":frame,"duration":duration}));
+    }
+    let (a,b,c) = (d.v1(0),d.v1(1),d.v1(2));
+    d.exec("timeline.select", json!({"clips":[a.id.0,b.id.0]}));
+    assert_eq!(d.menu("clip.group")["dialog"], "group");
+    assert!(d.has("group.name"));
+    d.ok("ui.set", json!({"clipDialog":{"name":"Highlights"}}));
+    d.click("group.ok");
+    assert!(d.app().ui.clip_dialog.is_none());
+    let g = d.v1(0).group.unwrap();
+    assert_eq!(d.v1(1).group, Some(g));
+    d.exec("timeline.select", json!({"clips":[c.id.0]}));
+    assert_eq!(d.menu("clip.sendToGroup")["dialog"], "sendToGroup");
+    let choice = format!("sendToGroup.group.{g}");
+    assert!(d.has(&choice));
+    d.click(&choice);
+    assert!(d.app().ui.clip_dialog.is_none());
+    assert_eq!(d.v1(2).id, c.id);
+    assert_eq!(d.v1(2).group, Some(g));
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.v1(2).group, None);
+}

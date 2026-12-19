@@ -78,6 +78,12 @@ jobs:
       - name: Test edit settings timeline UI
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-ui-egui --test it edit_settings_timeline_copy_prompt_and_paste --target x86_64-pc-windows-msvc
+      - name: Test named timeline groups and transfers
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-engine --lib named_groups_ --target x86_64-pc-windows-msvc
+      - name: Test named group dialogs
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-ui-egui --test it named_groups_timeline_dialogs_create_and_send --target x86_64-pc-windows-msvc
       - name: CLI smoke test and stage unsigned portable package
         shell: pwsh
         run: |

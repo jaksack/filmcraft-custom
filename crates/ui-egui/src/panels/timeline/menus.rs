@@ -48,6 +48,8 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Link", "clip.link"),
         ("Group", "clip.group"),
         ("Ungroup", "clip.ungroup"),
+        ("Send to Group…", "clip.sendToGroup"),
+        ("Rename Group…", "clip.renameGroup"),
         ("Synchronize…", "clip.synchronize"),
         ("Merge Clips…", "clip.mergeClips"),
         ("Nest…", "clip.nest"),
