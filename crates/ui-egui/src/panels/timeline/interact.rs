@@ -542,11 +542,11 @@ fn start_drag(
                 let _ = app.session.execute("timeline.select", json!({"clips": [clip.0], "toggle": true, "linked": !mods.alt}));
             } else if !sel.contains(&clip)
                 || (mods.alt && resp.clicked())
-                || (resp.clicked() && app.session.grouped_edit_settings_source().is_some_and(|source| source != clip))
+                || (resp.clicked() && seq.find_item(clip).is_some_and(|(_, item)| item.group.is_some()))
             {
                 // Alt-click isolates one side; Alt-drag keeps the selected group to copy.
-                // Clicking an already-selected HUD/adjustment group member puts it first
-                // for Copy Edit Settings but still selects the entire group.
+                // Normal left-click reselects the entire group, including after the
+                // same member was isolated via right-click. The clicked clip comes first.
                 let _ = app.session.execute("timeline.select", json!({"clips": [clip.0], "linked": !mods.alt}));
             }
             if resp.drag_started() {
@@ -1389,7 +1389,12 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
         && let Hit::Clip { clip, edge, track } = hit_secondary(seq, layout, p)
     {
         ctx.data_mut(|d| d.insert_temp(menu_clip_id, clip));
-        let target = edge.and_then(|e| EditPointTarget::at(seq, track, clip, e).map(|t| (t, e)));
+        // A grouped clip's context menu acts on that exact member. Even a narrow
+        // member near its edge must be accessible with the normal Selection tool.
+        // Keep edit-point menus for dedicated ripple/rolling tools and ungrouped cuts.
+        let grouped = seq.find_item(clip).is_some_and(|(_, item)| item.group.is_some());
+        let isolate = grouped && !matches!(tool, Tool::Rolling | Tool::Ripple);
+        let target = if isolate { None } else { edge.and_then(|e| EditPointTarget::at(seq, track, clip, e).map(|t| (t, e))) };
         ctx.data_mut(|d| d.insert_temp(edit_point_menu_id, target.map(|(t, _)| t)));
         if let Some((t, e)) = target {
             let on_it = app.session.state.edit_points.iter().any(|ep| (ep.out && Some(ep.clip) == t.left) || (!ep.out && Some(ep.clip) == t.right));
@@ -1405,10 +1410,13 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                 let edge = if e == filmcraft_edit::Edge::In { "in" } else { "out" };
                 let _ = app.session.execute("trim.selectEditPoint", json!({"clip": clip.0, "edge": edge, "kind": kind}));
             }
-        } else if !app.session.state.selection.contains(&clip)
-            || app.session.grouped_edit_settings_source().is_some_and(|source| source != clip)
-        {
-            // The context menu should copy from the member actually right-clicked.
+        } else if grouped {
+            // Right-click isolates the exact member without changing its group,
+            // the global linked-selection switch, or the usual left-click behaviour.
+            let _ = app.session.execute("timeline.select", json!({"clips": [clip.0], "linked": false}));
+        } else if !app.session.state.selection.contains(&clip) {
+            // Preserve an explicitly selected collection of ungrouped clips so the
+            // user can still right-click it to create a new group.
             let _ = app.session.execute("timeline.select", json!({"clips": [clip.0]}));
         }
     }

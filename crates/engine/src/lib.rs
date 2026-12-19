@@ -442,6 +442,9 @@ pub struct EditorState {
     /// that changes the gap.
     #[serde(default)]
     pub gap_selection: Option<GapSelection>,
+    /// Transient, revision-bound offer to close the gaps from the last clip move.
+    #[serde(skip)]
+    pub move_gap_offer: Option<clip_groups::MoveGapOffer>,
     /// Selected layers (indices among the graphic layers, 0 = back) of the selected graphic clip.
     #[serde(default)]
     pub graphic_layers: Vec<usize>,

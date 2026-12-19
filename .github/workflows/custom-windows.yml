@@ -83,7 +83,7 @@ jobs:
         run: cargo test --release --locked -p filmcraft-engine --lib named_groups_ --target x86_64-pc-windows-msvc
       - name: Test named group dialogs
         shell: pwsh
-        run: cargo test --release --locked -p filmcraft-ui-egui --test it named_groups_timeline_dialogs_create_and_send --target x86_64-pc-windows-msvc
+        run: cargo test --release --locked -p filmcraft-ui-egui --test it named_groups_timeline_dialogs_ --target x86_64-pc-windows-msvc
       - name: CLI smoke test and stage unsigned portable package
         shell: pwsh
         run: |

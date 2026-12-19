@@ -1,11 +1,11 @@
 //! Named, sequence-local clip groups and non-destructive same-track transfers.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use filmcraft_project::{ClipId, Sequence, TrackId, TrackItem};
-use filmcraft_time::Tick;
+use filmcraft_project::{ClipId, ItemId, Sequence, TrackId, TrackItem};
+use filmcraft_time::{Tick, TimeRange};
 use serde_json::{Value, json};
 
-use crate::{EngineError, Result, Session, commands};
+use crate::{EngineError, GapSelection, Result, Session, commands};
 
 // Store names with the sequence project item so old projects, undo, save and reload
 // all use the same persisted metadata without changing the project file schema.
@@ -121,9 +121,113 @@ fn shift(start: Tick, delta: i128) -> Result<Tick> {
     time(i128::from(start.0) + delta)
 }
 
+/// Equal displacement for every still-linked clip, even when it lives on another track.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RippleKey {
+    Clip(ClipId),
+    Linked(u64),
+}
+
+fn ripple_key(item: &TrackItem) -> RippleKey {
+    item.link.map_or(RippleKey::Clip(item.id), RippleKey::Linked)
+}
+
+/// Apply requested displacements to remaining clips without breaking linked offsets or
+/// changing track order. A removed span asks for a negative displacement; if the linked
+/// partner has no room to move earlier (or is locked), close only as much as is safe.
+/// Insertion asks for a positive displacement and pushes intact later clips as needed.
+/// Protected destination members and locked tracks may never be pushed.
+///
+/// A track's adjacent clips require next_delta >= previous_delta - existing_gap.
+/// All links share one displacement variable. The queue propagates those lower bounds
+/// until every edge is satisfied; all weights are nonpositive, so there is no positive cycle.
+fn ripple_remaining(
+    seq: &mut Sequence,
+    requested: &BTreeMap<ClipId, i128>,
+    closing: bool,
+    protected_group: Option<u64>,
+) -> Result<bool> {
+    if requested.is_empty() {
+        return Ok(true);
+    }
+    let mut deltas = BTreeMap::<RippleKey, i128>::new();
+    let mut minimum = BTreeMap::<RippleKey, i128>::new();
+    let mut fixed = BTreeSet::new();
+    let mut edges = BTreeMap::<RippleKey, Vec<(RippleKey, i128)>>::new();
+    for track in seq.all_tracks() {
+        for item in &track.items {
+            let key = ripple_key(item);
+            let delta = deltas.entry(key).or_insert(0);
+            if let Some(wanted) = requested.get(&item.id) {
+                *delta = if closing { (*delta).min(*wanted) } else { (*delta).max(*wanted) };
+            }
+            let floor = -i128::from(item.start.0);
+            minimum.entry(key).and_modify(|v| *v = (*v).max(floor)).or_insert(floor);
+            if track.locked || protected_group.is_some_and(|g| item.group == Some(g)) {
+                fixed.insert(key);
+            }
+        }
+        // Track items are sorted and nonoverlapping in every valid sequence.
+        for pair in track.items.windows(2) {
+            let from = ripple_key(&pair[0]);
+            let to = ripple_key(&pair[1]);
+            let gap = i128::from(pair[1].start.0) - i128::from(pair[0].end().0);
+            if gap < 0 {
+                return Err(EngineError::Other("An existing track contains overlapping clips; the timeline was not changed.".into()));
+            }
+            if from != to {
+                edges.entry(from).or_default().push((to, gap));
+            }
+        }
+    }
+    for (key, delta) in &mut deltas {
+        *delta = (*delta).max(minimum.get(key).copied().unwrap_or(0));
+        if fixed.contains(key) {
+            *delta = (*delta).max(0);
+        }
+    }
+    let mut queue: VecDeque<_> = deltas.keys().copied().collect();
+    let mut queued: BTreeSet<_> = deltas.keys().copied().collect();
+    while let Some(key) = queue.pop_front() {
+        queued.remove(&key);
+        let delta = deltas.get(&key).copied().unwrap_or(0);
+        if let Some(neighbours) = edges.get(&key) {
+            for &(next, gap) in neighbours {
+                let bound = delta - gap;
+                if let Some(now) = deltas.get_mut(&next)
+                    && bound > *now
+                {
+                    *now = bound;
+                    if queued.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    if fixed.iter().any(|key| deltas.get(key).is_some_and(|d| *d != 0)) {
+        return Err(EngineError::Other("Making room would move a locked clip or a member of the destination group. The timeline was not changed.".into()));
+    }
+    let mut fully_closed = true;
+    for track in seq.all_tracks_mut() {
+        for item in &mut track.items {
+            let delta = deltas.get(&ripple_key(item)).copied().unwrap_or(0);
+            if closing && requested.get(&item.id).is_some_and(|want| delta > *want) {
+                fully_closed = false;
+            }
+            if delta != 0 {
+                item.start = shift(item.start, delta)?;
+                time(i128::from(item.start.0) + i128::from(item.duration.0))?;
+            }
+        }
+        track.sort();
+    }
+    Ok(fully_closed)
+}
+
 /// Move the clicked clip, and its audio/video linked partners where linked selection is enabled.
 /// Group membership never expands the source selection. No existing clip is trimmed or overwritten.
-/// Close only the removed clip's span on its track; leave other channels alone.
+/// Close the removed span where possible; linked partners on other tracks follow safely.
 pub(crate) fn send(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "clip.sendToGroup";
     let anchor = source(s, p, CMD)?;
@@ -147,17 +251,19 @@ pub(crate) fn send(s: &mut Session, p: &Value) -> Result<Value> {
         let first = moves.iter().map(|(_, i)| i.start).min().ok_or_else(|| commands::bad(CMD, "No source clip"))?;
         let moved: BTreeSet<_> = moves.iter().map(|(_, i)| i.id).collect();
         let before = seq.clone();
-        // Work on the session's transaction copy. Close each vacated span from right to left.
-        moves.sort_by_key(|(_, i)| std::cmp::Reverse(i.start));
+        // Remove all moved members before computing a displacement. Calculate requests
+        // from original positions; linked peers inherit one common shift.
+        let mut closing = BTreeMap::<ClipId, i128>::new();
         for (tid, item) in &moves {
             let track = seq.track_mut(*tid).ok_or(filmcraft_edit::EditError::NoTrack(*tid))?;
             track.items.retain(|i| i.id != item.id);
-            for i in &mut track.items {
+            for i in &track.items {
                 if !moved.contains(&i.id) && i.start >= item.end() {
-                    i.start = shift(i.start, -i128::from(item.duration.0))?;
+                    *closing.entry(i.id).or_default() -= i128::from(item.duration.0);
                 }
             }
         }
+        let gap_closed = ripple_remaining(seq, &closing, true, None)?;
         let end = seq.all_tracks().flat_map(|t| &t.items).filter(|i| i.group == Some(group)).map(TrackItem::end).max()
             .ok_or_else(|| commands::bad(CMD, "The destination group no longer has any clips"))?;
         // Append at the group's actual end after closing the old gap, not a stale timestamp.
@@ -171,49 +277,120 @@ pub(crate) fn send(s: &mut Session, p: &Value) -> Result<Value> {
             time(i128::from(i.start.0) + i128::from(i.duration.0))?;
         }
         let tracks: BTreeSet<_> = moves.iter().map(|(tid, _)| *tid).collect();
-        for tid in tracks {
+        let mut opening = BTreeMap::<ClipId, i128>::new();
+        for &tid in &tracks {
             let items: Vec<_> = moves.iter().filter(|(t, _)| *t == tid).map(|(_, i)| i).collect();
             let start = items.iter().map(|i| i.start).min().ok_or_else(|| commands::bad(CMD, "No source clip"))?;
             let finish = items.iter().map(|i| i.end()).max().ok_or_else(|| commands::bad(CMD, "No source clip"))?;
-            let track = seq.track_mut(tid).ok_or(filmcraft_edit::EditError::NoTrack(tid))?;
+            let track = seq.track(tid).ok_or(filmcraft_edit::EditError::NoTrack(tid))?;
             if track.items.iter().any(|i| i.start < start && i.end() > start) {
                 return Err(EngineError::Other("Another clip spans the destination group’s end on this track. Move it or use a different group first.".into()));
             }
-            // Shift later clips as intact items only if the appended block needs room.
+            // Make room on the source track, propagating the same shift to linked
+            // partners elsewhere. Never move any existing member of the destination.
             if let Some(next) = track.items.iter().filter(|i| i.start >= start).map(|i| i.start).min().filter(|t| *t < finish) {
                 let delta = i128::from(finish.0) - i128::from(next.0);
-                for i in track.items.iter_mut().filter(|i| i.start >= next) {
-                    i.start = shift(i.start, delta)?;
-                    time(i128::from(i.start.0) + i128::from(i.duration.0))?;
+                for i in track.items.iter().filter(|i| i.start >= next) {
+                    opening.insert(i.id, delta);
                 }
             }
-            track.items.extend(items.into_iter().cloned());
-            track.sort();
         }
-        // Don't desynchronise other linked audio/video pairs while shifting the source track.
-        let mut deltas = BTreeMap::new();
-        for t in before.all_tracks() {
-            for i in &t.items {
-                if moved.contains(&i.id) {
-                    continue;
-                }
-                let Some(link) = i.link else { continue };
-                let Some((_, now)) = seq.find_item(i.id) else { continue };
-                let delta = i128::from(now.start.0) - i128::from(i.start.0);
-                if deltas.insert(link, delta).is_some_and(|prior| prior != delta) {
-                    return Err(EngineError::Other("Closing the gap would desynchronise another linked clip. The timeline was not changed.".into()));
-                }
-            }
+        ripple_remaining(seq, &opening, false, Some(group))?;
+        for tid in tracks {
+            let track = seq.track_mut(tid).ok_or(filmcraft_edit::EditError::NoTrack(tid))?;
+            track.items.extend(moves.iter().filter(|(t, _)| *t == tid).map(|(_, i)| i.clone()));
+            track.sort();
         }
         follow_transitions(&before, seq)?;
         state.selection = vec![anchor];
-        state.selection.extend(seq.all_tracks().flat_map(|t| &t.items)
-            .filter(|i| i.group == Some(group) && i.id != anchor).map(|i| i.id));
         state.transition_selection.clear();
         state.caption_selection.clear();
         state.edit_points.clear();
         state.gap_selection = None;
-        Ok(json!({"group":group,"name":label,"moved":moves.iter().map(|(_, i)| i.id.0).collect::<Vec<_>>()}))
+        Ok(json!({"group":group,"name":label,"gapClosed":gap_closed,"moved":moves.iter().map(|(_, i)| i.id.0).collect::<Vec<_>>()}))
+    })
+}
+
+/// An optional, short-lived offer tied to the sequence/revision of the last real clip move.
+/// These are only newly vacated spans, not unrelated empty time already on the timeline.
+#[derive(Clone, Debug)]
+pub struct MoveGapOffer {
+    sequence: ItemId,
+    revision: u64,
+    spans: Vec<GapSelection>,
+}
+
+pub(crate) fn record_move_gaps(s: &mut Session, vacated: &[(TrackId, TimeRange)]) {
+    let Some(sequence) = s.state.active_sequence else {
+        s.state.move_gap_offer = None;
+        return;
+    };
+    let Some(seq) = s.active_sequence() else {
+        s.state.move_gap_offer = None;
+        return;
+    };
+    let mut spans = Vec::new();
+    for &(track, old) in vacated {
+        let Some(tr) = seq.track(track) else { continue };
+        for gap in filmcraft_edit::through::track_gaps(tr) {
+            let start = old.start.max(gap.start);
+            let end = old.end().min(gap.end());
+            if start < end {
+                let span = GapSelection { track, range: TimeRange::from_bounds(start, end) };
+                if !spans.contains(&span) {
+                    spans.push(span);
+                }
+            }
+        }
+    }
+    s.state.move_gap_offer = if spans.is_empty() {
+        None
+    } else {
+        Some(MoveGapOffer { sequence, revision: s.revision, spans })
+    };
+}
+
+pub fn pending_move_gaps(s: &Session) -> usize {
+    live_move_gap_offer(s).map_or(0, |offer| offer.spans.len())
+}
+
+fn live_move_gap_offer(s: &Session) -> Option<&MoveGapOffer> {
+    s.state.move_gap_offer.as_ref().filter(|o| Some(o.sequence) == s.state.active_sequence && o.revision == s.revision)
+}
+
+pub(crate) fn can_close_move_gaps(s: &Session) -> std::result::Result<(), String> {
+    if pending_move_gaps(s) == 0 { Err("No new gaps from the last move".into()) } else { Ok(()) }
+}
+
+pub(crate) fn keep_move_gaps(s: &mut Session, _: &Value) -> Result<Value> {
+    s.state.move_gap_offer = None;
+    Ok(Value::Null)
+}
+
+pub(crate) fn close_move_gaps(s: &mut Session, _: &Value) -> Result<Value> {
+    let offer = live_move_gap_offer(s).cloned().ok_or_else(|| EngineError::Other("There are no current move gaps to close".into()))?;
+    s.edit_sequence("Close Move Gaps", |seq, _, state| {
+        let mut request = BTreeMap::<ClipId, i128>::new();
+        for vacated in &offer.spans {
+            let track = seq.track(vacated.track).ok_or(filmcraft_edit::EditError::NoTrack(vacated.track))?;
+            // Recheck the actual gap. Only subtract the part newly created by moving
+            // a clip, preserving any pre-existing blank space adjacent to it.
+            let gap = filmcraft_edit::through::track_gaps(track).into_iter().find(|g| {
+                g.start <= vacated.range.start && g.end() >= vacated.range.end()
+            }).ok_or_else(|| EngineError::Other("The timeline gap has changed".into()))?;
+            for item in track.items.iter().filter(|i| i.start >= gap.end()) {
+                *request.entry(item.id).or_default() -= i128::from(vacated.range.duration.0);
+            }
+        }
+        let before = seq.clone();
+        let all_closed = ripple_remaining(seq, &request, true, None)?;
+        if *seq == before {
+            return Err(EngineError::Other("No part of the gap can close safely without moving locked or blocked linked clips.".into()));
+        }
+        follow_transitions(&before, seq)?;
+        state.move_gap_offer = None;
+        state.gap_selection = None;
+        Ok(json!({"gapClosed":all_closed}))
     })
 }
 
@@ -355,4 +532,119 @@ mod tests {
         assert_eq!(audio.group, Some(b));
         assert_eq!(clip(&s, sounds[1]).1.start, clip(&s, ids[1]).1.start);
     }
+    #[test]
+    fn named_groups_send_actual_adjustment_layer_without_moving_video_or_audio() {
+        let (mut s, ids) = setup(true);
+        let duration = s.sequence_rate().tick_of(48).0;
+        let layer_item = s.execute("file.newAdjustmentLayer", json!({"seconds":5})).unwrap()["item"].as_u64().unwrap();
+        s.execute("timeline.place", json!({"item":layer_item,"track":"V2","audio":false,"frame":0,"duration":duration})).unwrap();
+        let layer = s.active_sequence().unwrap().video_tracks[1].items[0].id;
+        let source = make(&mut s, &[layer, ids[0]], "Source");
+        let dest = make(&mut s, &ids[2..4], "Destination");
+        let before = s.project.clone();
+        let original = clip(&s, layer);
+        let target_end = clip(&s, ids[3]).1.end();
+        let footage: Vec<_> = s.active_sequence().unwrap().all_tracks()
+            .flat_map(|t| t.items.iter().filter(|i| i.id != layer).cloned()).collect();
+        s.execute("timeline.select", json!({"clips":[layer.0],"linked":false})).unwrap();
+        assert_eq!(s.state.selection, vec![layer]);
+        let result = s.execute("clip.sendToGroup", json!({"clip":layer.0,"group":dest})).unwrap();
+        assert_eq!(result["moved"], json!([layer.0]));
+        let (track, now) = clip(&s, layer);
+        assert_eq!(track, original.0);
+        let mut expected = original.1;
+        expected.start = target_end;
+        expected.group = Some(dest);
+        assert_eq!(now, expected);
+        assert_eq!(clip(&s, ids[0]).1.group, Some(source));
+        for original in footage {
+            assert_eq!(clip(&s, original.id).1, original);
+        }
+        assert_eq!(s.state.selection, vec![layer]);
+        s.active_sequence().unwrap().check().unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(*s.project, *before);
+    }
+
+    #[test]
+    fn named_groups_send_unlinked_video_ripples_linked_followers_in_sync() {
+        let (mut s, ids) = setup(true);
+        let sounds: Vec<_> = s.active_sequence().unwrap().audio_tracks[0].items.iter().map(|i| i.id).collect();
+        // A picture-only clip precedes linked footage, just as with mixed HUD/video edits.
+        s.edit_sequence("Fixture", |seq, _, _| {
+            seq.find_item_mut(ids[0]).unwrap().1.link = None;
+            seq.audio_tracks[0].items.retain(|i| i.id != sounds[0]);
+            Ok(())
+        }).unwrap();
+        let a = make(&mut s, &ids[..2], "Source");
+        let b = make(&mut s, &ids[2..4], "Destination");
+        let before = s.project.clone();
+        let result = s.execute("clip.sendToGroup", json!({"clip":ids[0].0,"group":b})).unwrap();
+        assert_eq!(result["gapClosed"], json!(true));
+        assert_eq!(clip(&s, ids[1]).1.start, Tick::ZERO);
+        assert_eq!(clip(&s, ids[1]).1.group, Some(a));
+        assert_eq!(clip(&s, ids[0]).1.start, clip(&s, ids[3]).1.end());
+        for n in 1..ids.len() {
+            assert_eq!(clip(&s, ids[n]).1.start, clip(&s, sounds[n]).1.start);
+            assert_eq!(clip(&s, ids[n]).1.link, clip(&s, sounds[n]).1.link);
+        }
+        s.active_sequence().unwrap().check().unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(*s.project, *before);
+    }
+
+    #[test]
+    fn named_groups_send_keeps_partial_gap_when_earlier_audio_blocks_ripple() {
+        let (mut s, ids) = setup(true);
+        let sounds: Vec<_> = s.active_sequence().unwrap().audio_tracks[0].items.iter().map(|i| i.id).collect();
+        // An independent audio clip occupies the otherwise vacated span. Moving
+        // the linked followers back would overwrite it, so keep the needed gap.
+        s.edit_sequence("Fixture", |seq, _, _| {
+            seq.find_item_mut(ids[0]).unwrap().1.link = None;
+            seq.find_item_mut(sounds[0]).unwrap().1.link = None;
+            Ok(())
+        }).unwrap();
+        let b = make(&mut s, &ids[2..4], "Destination");
+        let original_sound = clip(&s, sounds[0]).1;
+        let result = s.execute("clip.sendToGroup", json!({"clip":ids[0].0,"group":b})).unwrap();
+        assert_eq!(result["gapClosed"], json!(false));
+        assert_eq!(clip(&s, sounds[0]).1, original_sound);
+        assert_eq!(clip(&s, ids[0]).1.start, clip(&s, ids[3]).1.end());
+        for n in 1..ids.len() {
+            assert_eq!(clip(&s, ids[n]).1.start, clip(&s, sounds[n]).1.start);
+        }
+        s.active_sequence().unwrap().check().unwrap();
+    }
+
+    #[test]
+    fn named_groups_optional_move_gap_closes_only_on_request_and_undo() {
+        let (mut s, ids) = setup(true);
+        let sounds: Vec<_> = s.active_sequence().unwrap().audio_tracks[0].items.iter().map(|i| i.id).collect();
+        let end = s.sequence_rate().tick_of(288);
+        let mv = json!({"moves":[{"clip":ids[1].0,"track":"V1","time":end.0}],"linked":true});
+        let initial = s.project.clone();
+        s.execute("timeline.move", mv.clone()).unwrap();
+        assert!(pending_move_gaps(&s) > 0);
+        assert!(clip(&s, ids[2]).1.start > clip(&s, ids[0]).1.end());
+        let after_move = s.project.clone();
+        s.execute("timeline.keepMoveGaps", json!({})).unwrap();
+        assert_eq!(*s.project, *after_move);
+        assert_eq!(pending_move_gaps(&s), 0);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(*s.project, *initial);
+        s.execute("timeline.move", mv).unwrap();
+        let after_move = s.project.clone();
+        s.execute("timeline.closeMoveGaps", json!({})).unwrap();
+        assert_eq!(clip(&s, ids[2]).1.start, clip(&s, ids[0]).1.end());
+        // The additional gap before the relocated clip is not removed.
+        assert!(clip(&s, ids[1]).1.start > clip(&s, ids[4]).1.end());
+        for n in 0..ids.len() {
+            assert_eq!(clip(&s, ids[n]).1.start, clip(&s, sounds[n]).1.start);
+        }
+        assert_eq!(pending_move_gaps(&s), 0);
+        s.active_sequence().unwrap().check().unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(*s.project, *after_move);
+    }
+
 }

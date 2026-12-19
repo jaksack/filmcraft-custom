@@ -811,7 +811,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         Some("ok") => {
             let params = finish(&d);
             match app.session.execute(&d.command, params) {
-                Ok(_) => {
+                Ok(result) => {
+                    if d.command == "clip.sendToGroup" && result["gapClosed"].as_bool() == Some(false) {
+                        app.ui.status = tl!("Clip sent to group. Some space was kept to preserve linked audio/video alignment.").to_string();
+                    }
                     app.ui.clip_dialog = None;
                     return;
                 }

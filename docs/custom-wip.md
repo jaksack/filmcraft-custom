@@ -21,11 +21,21 @@ Open Window > UFC HUD Studio > Open UFC HUD Studio. This dockable launcher opens
 Select clips and choose Group (or Ctrl+G) to name a group. Right-click any individual timeline
 clip and choose Send to Group to append it to a named group in the same sequence. Linked audio/video
 partners travel together when linked selection is enabled; the rest of the old group does not.
-The transfer closes the removed span on its original track(s), then appends after the destination
-group's last clip. Later material on those tracks is moved intact only if room is needed.
-Unrelated tracks are not rippled. Transfers that would overlap existing material at the insertion
-point, move a locked clip, or desynchronize another linked pair are refused without editing.
+A normal left-click selects the whole group; right-click isolates the exact grouped member without
+ungrouping it (dedicated trim tools still have edit-point menus). The transfer works on any timeline
+clip, including adjustment layers and graphics, and closes the removed span as far as safe, then
+appends after the destination group's last clip. Linked followers on other tracks move together as
+needed; if a linked partner cannot move earlier without a collision, a partial gap remains and a
+status message explains why. Existing clips are never trimmed or overwritten; locked tracks and
+existing destination members are protected when making room.
 Separate clips that are no longer adjacent lose their shared transition; individual fades follow
 the clip. Undo reverses the whole transfer. Group names are stored with the sequence in the project.
 Previously unnamed groups (including HUD Studio imports and automatically copied groups) have a
 generated group name; use Rename Group to give them a custom name.
+
+## Optional gap closure after moving clips
+A regular timeline clip move that leaves a bounded empty span offers **Close gaps** on the
+Timeline toolbar (also Sequence > Close Gaps From Last Move). Choose **Keep** or continue
+editing to leave the gaps in place. Only time vacated by the last move is removed, not unrelated
+blank spaces. Linked picture and audio remain synchronized, locked tracks are respected, and
+closing gaps is a separate undoable edit. If the gaps cannot safely be closed, the editor explains why.

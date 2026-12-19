@@ -681,6 +681,11 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
     // asked to, with what is left of it, so the caller hears about it instead of finding out later.
     let after = spots(s);
     let moved = |c: u64| moves.iter().any(|m| m.0.0 == c) && !copy;
+    // Capture only newly exposed portions of original moved clips, not the user's
+    // pre-existing gaps. The close action remains optional and revision-bound.
+    let vacated: Vec<_> = before.iter().filter(|b| moved(b.0))
+        .map(|b| (b.1, TimeRange::from_bounds(b.2, b.3))).collect();
+    crate::clip_groups::record_move_gaps(s, &vacated);
     let new = |c: u64| !before.iter().any(|b| b.0 == c) && !copied.iter().any(|k| k.0 == c);
     let mut overwritten = Vec::new();
     for &(c, track, start, end, item) in before.iter().filter(|b| !moved(b.0)) {
@@ -3413,6 +3418,8 @@ fn build() -> Vec<CommandSpec> {
             Ok(json!({"selection": s.state.selection.iter().map(|c| c.0).collect::<Vec<_>>()}))
         }),
         cmd!("timeline.selectGap", "Select Gap", [], None, r#"{"track":"V1"|id,"time":ticks|"frame":n|"seconds":f}"#, has_seq, select_gap),
+        cmd!("timeline.closeMoveGaps", "Close Gaps From Last Move", ["Sequence"], None, "{}", crate::clip_groups::can_close_move_gaps, crate::clip_groups::close_move_gaps),
+        cmd!("timeline.keepMoveGaps", "Keep Gaps From Last Move", [], None, "{}", crate::clip_groups::can_close_move_gaps, crate::clip_groups::keep_move_gaps),
         cmd!(
             "timeline.move",
             "Move Clips",

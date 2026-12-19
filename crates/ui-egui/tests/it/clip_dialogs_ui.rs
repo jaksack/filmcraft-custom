@@ -882,3 +882,102 @@ fn named_groups_timeline_dialogs_create_and_send() {
     d.exec("edit.undo", json!({}));
     assert_eq!(d.v1(2).group, None);
 }
+
+
+#[test]
+fn named_groups_timeline_dialogs_right_click_isolates_group_member_and_sends_it() {
+    let mut d = Driver::demo();
+    let item = d.item_named("Ocean_Sunset.mp4");
+    d.exec("file.newSequence", json!({"name":"Right-click groups","video":2,"audio":1}));
+    let duration = d.app().session.sequence_rate().tick_of(48).0;
+    for frame in [0, 48, 96, 144] {
+        d.exec("timeline.place", json!({"item":item,"track":"V1","audio":false,"frame":frame,"duration":duration}));
+    }
+    d.ok("ui.set", json!({"timeline":{"pps":40.0,"scroll":0.0}}));
+    d.frames(3);
+    let (a,b,c,e) = (d.v1(0),d.v1(1),d.v1(2),d.v1(3));
+    let source = d.exec("clip.group", json!({"clips":[a.id.0,b.id.0],"name":"Source"}))["group"].as_u64().unwrap();
+    let dest = d.exec("clip.group", json!({"clips":[c.id.0,e.id.0],"name":"Destination"}))["group"].as_u64().unwrap();
+    d.exec("timeline.select", json!({"clips":[a.id.0]}));
+    assert_eq!(d.app().session.state.selection.len(), 2);
+    let b_widget = format!("timeline.clip.{}", b.id.0);
+    d.ok("ui.click", json!({"id":b_widget,"fx":0.5,"button":"right"}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection, vec![b.id]);
+    assert_eq!(d.v1(1).group, Some(source));
+    assert!(d.has("timeline.clipMenu.clip.sendToGroup"));
+    d.ok("ui.key", json!({"key":"Escape"}));
+    d.frames(3);
+    d.ok("ui.click", json!({"id":b_widget,"fx":0.5}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection.len(), 2, "left-click reselects the group");
+    // Even close to a grouped clip's edge, Selection mode opens the clip menu.
+    d.ok("ui.click", json!({"id":b_widget,"fx":0.05,"button":"right"}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection, vec![b.id]);
+    d.click("timeline.clipMenu.clip.sendToGroup");
+    assert_eq!(d.app().ui.clip_dialog.as_ref().unwrap().params["clip"], json!(b.id.0));
+    d.click(&format!("sendToGroup.group.{dest}"));
+    assert!(d.app().ui.clip_dialog.is_none());
+    let q = d.app().session.active_sequence().unwrap();
+    assert_eq!(q.find_item(a.id).unwrap().1.group, Some(source));
+    assert_eq!(q.find_item(b.id).unwrap().1.group, Some(dest));
+    assert_eq!(q.find_item(b.id).unwrap().1.start, q.find_item(e.id).unwrap().1.end());
+}
+
+#[test]
+fn named_groups_timeline_dialogs_can_send_a_grouped_adjustment_layer() {
+    let mut d = Driver::demo();
+    let item = d.item_named("Ocean_Sunset.mp4");
+    d.exec("file.newSequence", json!({"name":"Layer transfer","video":2,"audio":1}));
+    let duration = d.app().session.sequence_rate().tick_of(48).0;
+    for frame in [0, 48, 96] {
+        d.exec("timeline.place", json!({"item":item,"track":"V1","audio":false,"frame":frame,"duration":duration}));
+    }
+    let (a,b,c) = (d.v1(0),d.v1(1),d.v1(2));
+    let layer_item = d.exec("file.newAdjustmentLayer", json!({"seconds":5}))["item"].as_u64().unwrap();
+    d.exec("timeline.place", json!({"item":layer_item,"track":"V2","audio":false,"frame":0,"duration":duration}));
+    let layer = d.app().session.active_sequence().unwrap().video_tracks[1].items[0].clone();
+    let source = d.exec("clip.group", json!({"clips":[a.id.0,layer.id.0],"name":"Source"}))["group"].as_u64().unwrap();
+    let dest = d.exec("clip.group", json!({"clips":[b.id.0,c.id.0],"name":"Destination"}))["group"].as_u64().unwrap();
+    d.ok("ui.set", json!({"timeline":{"pps":40.0,"scroll":0.0}}));
+    d.frames(3);
+    d.exec("timeline.select", json!({"clips":[a.id.0]}));
+    assert_eq!(d.app().session.state.selection.len(), 2);
+    d.ok("ui.click", json!({"id":format!("timeline.clip.{}",layer.id.0),"fx":0.5,"button":"right"}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection, vec![layer.id]);
+    d.click("timeline.clipMenu.clip.sendToGroup");
+    assert_eq!(d.app().ui.clip_dialog.as_ref().unwrap().params["clip"], json!(layer.id.0));
+    d.click(&format!("sendToGroup.group.{dest}"));
+    assert!(d.app().ui.clip_dialog.is_none());
+    let q = d.app().session.active_sequence().unwrap();
+    let (track, moved) = q.find_item(layer.id).unwrap();
+    assert_eq!(track,q.video_tracks[1].id);
+    assert_eq!(moved.start,c.end());
+    assert_eq!(moved.group,Some(dest));
+    assert_eq!(q.find_item(a.id).unwrap().1.group,Some(source));
+    assert_eq!(q.find_item(c.id).unwrap().1.start,c.start);
+}
+
+#[test]
+fn named_groups_timeline_dialogs_offer_optional_move_gap_closure() {
+    let mut d = Driver::demo();
+    let item = d.item_named("Ocean_Sunset.mp4");
+    d.exec("file.newSequence", json!({"name":"Move gaps","video":1,"audio":1}));
+    let rate = d.app().session.sequence_rate();
+    let duration = rate.tick_of(48).0;
+    for frame in [0, 48, 96] {
+        d.exec("timeline.place", json!({"item":item,"track":"V1","audio":false,"frame":frame,"duration":duration}));
+    }
+    let (a,b,c) = (d.v1(0),d.v1(1),d.v1(2));
+    d.exec("timeline.move", json!({"moves":[{"clip":b.id.0,"track":"V1","time":rate.tick_of(192).0}]}));
+    d.frames(3);
+    assert!(d.has("timeline.closeMoveGaps"));
+    assert_eq!(d.v1(1).start, c.start);
+    d.click("timeline.closeMoveGaps");
+    assert_eq!(d.v1(1).id, c.id);
+    assert_eq!(d.v1(1).start, a.end());
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.v1(1).start, c.start);
+}

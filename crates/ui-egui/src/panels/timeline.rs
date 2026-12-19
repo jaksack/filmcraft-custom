@@ -316,6 +316,27 @@ fn edit_settings_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect) {
             }
         }
     }
+    if filmcraft_engine::clip_groups::pending_move_gaps(&app.session) > 0 && toolbar.available_width() >= 95.0 {
+        let close = toolbar.add(egui::Button::new(tl!("Close gaps")).min_size(vec2(0.0, 24.0)))
+            .on_hover_text(tl!("Close only the gaps created by the last move, keeping linked clips together"));
+        app.auto.add_response("timeline.closeMoveGaps", &close, tl!("Close gaps"));
+        if close.clicked() {
+            match app.session.execute("timeline.closeMoveGaps", json!({})) {
+                Ok(result) if result["gapClosed"].as_bool() == Some(false) => {
+                    app.ui.status = tl!("Gaps closed as far as possible; some space was kept for linked clips.").to_string();
+                }
+                Ok(_) => {}
+                Err(e) => app.ui.status = e.to_string(),
+            }
+        }
+        if toolbar.available_width() >= 45.0 {
+            let keep = toolbar.add(egui::Button::new(tl!("Keep")).min_size(vec2(0.0, 24.0))).on_hover_text(tl!("Keep the gaps from the last move"));
+            app.auto.add_response("timeline.keepMoveGaps", &keep, tl!("Keep gaps"));
+            if keep.clicked() {
+                let _ = app.session.execute("timeline.keepMoveGaps", json!({}));
+            }
+        }
+    }
     if let Some(name) = copied {
         if toolbar.available_width() >= 150.0 {
             let clear = toolbar.add(egui::Button::new(tl!("Clear")).min_size(vec2(0.0, 24.0))).on_hover_text(tl!("Clear copied edit settings"));
