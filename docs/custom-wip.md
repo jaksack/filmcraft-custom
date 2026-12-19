@@ -39,3 +39,46 @@ Timeline toolbar (also Sequence > Close Gaps From Last Move). Choose **Keep** or
 editing to leave the gaps in place. Only time vacated by the last move is removed, not unrelated
 blank spaces. Linked picture and audio remain synchronized, locked tracks are respected, and
 closing gaps is a separate undoable edit. If the gaps cannot safely be closed, the editor explains why.
+
+## JackCraft Content Studio
+
+Open **Window > Content Studio** or switch to the **Content Studio** workspace. The new
+panel uses the existing editor and export engine. Its inbox, profiles, publication queue,
+downloads and exports are persistent in the custom data directory under `Content Studio`.
+Source files are never deleted automatically. Windows is required for the account bridge.
+
+* **Accounts:** connect Twitch with a registered public/device-flow Twitch app Client ID and
+  follow the browser authorization. Connect YouTube with a Google Desktop OAuth client JSON
+  file from your own configured developer project. For Instagram, use an authorized
+  Instagram professional account token with content-publishing permission; for Facebook,
+  use the Page access token and ID with Reels publishing permissions. These developer
+  accounts and permissions must first be set up and authorized by the owner. The bridge
+  stores credentials under Windows DPAPI CurrentUser; never send tokens in chat. Kick
+  currently validates the account only; download paths use authorized local recordings.
+  TikTok is explicitly a manual upload handoff, not an automated private posting tool.
+* **Inbox / VODs:** Twitch clips from the connected broadcaster can be synced manually or
+  periodically while JackCraft is open. The official clip download and VOD-clip endpoints
+  require the applicable broadcaster/editor permission. VODs can also be imported locally
+  and trimmed to a selected time range. OBS requires the local v5 WebSocket server enabled
+  and replay buffer already running. A watched local folder finds stable video recordings
+  without deleting or changing originals. Local files may be added manually as well.
+* **Profiles:** save the current sequence size/rate and selected picture/audio edit stack,
+  including the portable static grading look and first caption track style, or create a
+  fresh vertical profile. The selected clip must be footage for a useful recipe. The
+  preparation action creates a separate, editable sequence inside the current project.
+  Fill/fit, optional Whisper transcription, editable captions and transcript-pause removal
+  are supported. Download the chosen speech model first; review all automatically edited
+  cuts/captions. Recognition uses the existing engine, not a new GPU transcription system.
+  Captured effects follow existing edit-copy semantics and grades are static snapshots.
+  Full multi-layer sequence templates, music beds, overlay transitions and destination
+  analytics/semantic AI highlight selection are not implemented.
+* **Publish:** render to MP4, review the result, choose connected destinations and enter
+  metadata. Queue jobs and explicitly approve before uploading. Supported API destinations
+  are YouTube (including its native scheduled publication), Instagram Reels and Facebook
+  Reels. TikTok opens the manual upload destination. Platform approval, account type,
+  media specs and API limits apply. Successful submission is distinct from final platform
+  processing. Interrupted or uncertain uploads require manual reconciliation to avoid
+  duplicate posts. The calendar tracks scheduled YouTube jobs and the local publishing
+  history, not unattended scheduling when the editor is closed.
+* Platform operations require live owner-authorized account testing after the Windows build.
+  No credentials or published test posts are included in the automated build.

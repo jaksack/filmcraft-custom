@@ -109,6 +109,8 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("file.closeProject", "Close Project", &["File"], Some("Cmd+Shift+W"), r#"{"force":bool?}"#, always, close_project),
         spec("file.saveAll", "Save All", &["File"], None, "{}", always, |s, _| s.execute("file.save", json!({}))),
         // ---------------- Edit ----------------
+        spec("content.captureProfile", "Capture Content Profile", &[], None, "{}", has_seq, edit_settings::capture_content_profile),
+        spec("content.prepareClip", "Prepare Content Clip", &[], None, r#"{"path":str,"name":str,"profile":object,"startSeconds":f64?,"endSeconds":f64?}"#, always, edit_settings::prepare_content),
         spec("edit.copyEditSettings", "Copy Edit Settings", &["Edit"], None, r#"{"clips":[id]?}"#, edit_settings::can_copy, edit_settings::copy),
         spec("edit.pasteEditSettings", "Paste Edit Settings", &["Edit"], None, r#"{"clips":[id]?}"#, edit_settings::can_paste, edit_settings::paste),
         spec("edit.clearEditSettings", "Clear Copied Edit Settings", &["Edit"], None, "{}", edit_settings::can_clear, edit_settings::clear),

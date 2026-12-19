@@ -34,6 +34,7 @@ pub enum PanelKind {
     LutLibrary,
     MediaConverter,
     UfcHudStudio,
+    ContentStudio,
     LumetriScopes,
     EssentialGraphics,
     EssentialSound,
@@ -49,7 +50,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 31] = [
+    pub const ALL: [PanelKind; 32] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -69,6 +70,7 @@ impl PanelKind {
         PanelKind::LumetriColor,
         PanelKind::MediaConverter,
         PanelKind::UfcHudStudio,
+        PanelKind::ContentStudio,
         PanelKind::LumetriScopes,
         PanelKind::EssentialGraphics,
         PanelKind::EssentialSound,
@@ -104,6 +106,7 @@ impl PanelKind {
             PanelKind::LutLibrary => "Color Grading & LUT Library",
             PanelKind::MediaConverter => "Media Converter",
             PanelKind::UfcHudStudio => "UFC HUD Studio",
+            PanelKind::ContentStudio => "Content Studio",
             PanelKind::LumetriScopes => "Video Scopes",
             PanelKind::EssentialGraphics => "Essential Graphics",
             PanelKind::EssentialSound => "Essential Sound",
@@ -173,8 +176,8 @@ fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<Panel
     Node::split(Axis::Y, size, a, b)
 }
 
-pub const WORKSPACES: [&str; 11] =
-    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Script", "Learning", "Review", "All Panels"];
+pub const WORKSPACES: [&str; 12] =
+    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Script", "Learning", "Review", "Content Studio", "All Panels"];
 
 /// The user's workspaces file, beside `preferences.json` in the data directory.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
@@ -696,6 +699,11 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             ),
             tabs(&[Program], 0),
         ),
+        "Content Studio" => hsplit(
+            Ratio(0.38),
+            tabs(&[ContentStudio, Project, MediaBrowser], 0),
+            vsplit(Ratio(0.55), tabs(&[Program, Source, EffectControls, Text], 0), bottom_editing()),
+        ),
         "All Panels" => vsplit(
             Ratio(0.5),
             hsplit(
@@ -703,7 +711,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 tabs(&[Source, EffectControls, AudioClipMixer, Metadata, LumetriScopes, Text], 0),
                 hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer, MediaConverter], 0)),
             ),
-            hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
+            hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History, ContentStudio], 0), bottom_editing()),
         ),
         // Editing (default), Learning, Review — Premiere 26 factory layout:
         // top: Source group | Program | Properties; bottom: Project group | Tools | Timeline | Meters.

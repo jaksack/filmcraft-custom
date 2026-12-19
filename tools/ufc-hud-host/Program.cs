@@ -85,11 +85,12 @@ Fight_Timer_HUD.html|a5e4521845f5258747d60223729d1069e21afbfcb5cf625f3314571484a
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--content-bridge") return ContentBridge.Run(args[1]);
         if (args.Length == 1 && args[0] == "--self-test")
         {
             using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("abc"));
             return Files.Count == 19 && Files.Values.All(h => h.Length == 64)
-                && StudioIntegration.SelfTest() && ArchiveSha.Length == 64 && Hash(input) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                && StudioIntegration.SelfTest() && ContentBridge.SelfTest() && ArchiveSha.Length == 64 && Hash(input) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 ? 0 : 1;
         }
         ApplicationConfiguration.Initialize();

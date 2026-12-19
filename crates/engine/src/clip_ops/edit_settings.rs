@@ -247,3 +247,176 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     Ok(json!({"clips": count, "changed": changed, "unmatched": unmatched}))
 }
+
+
+// Content Studio profiles are portable user-created recipes, independent of the
+// transient copy/paste clipboard. A graded clip uses the existing embedded LUT
+// profile, so no project-local LUT reference is applied to another project.
+pub(super) fn capture_content_profile(s: &mut Session, _: &Value) -> Result<Value> {
+    let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let settings = q.settings.clone();
+    let caption = q.caption_tracks.first().map(|t| t.style.clone());
+    let source: Vec<_> = sources(s, &s.state.selection).map_err(EngineError::Other)?
+        .into_iter().map(|(kind, item)| (kind, item.clone())).collect();
+    let video = source.iter().find(|(kind, _)| *kind == TrackKind::Video).map(|(_, it)| it.clone());
+    let audio = source.iter().find(|(kind, _)| *kind == TrackKind::Audio).map(|(_, it)| it.clone());
+    let grade = if let Some(it) = &video {
+        if it.effects.iter().any(|e| e.effect == "lumetri") {
+            s.execute("lumetri.captureProfile", json!({"clip":it.id.0}))?
+        } else { Value::Null }
+    } else { Value::Null };
+    let video = video.map(|mut it| {
+        it.effects.retain(|e| e.effect != "lumetri");
+        it
+    });
+    Ok(json!({"version":1,"width":settings.width,"height":settings.height,
+        "fps":settings.frame_rate.num as f64 / settings.frame_rate.den as f64,
+        "video":video,"audio":audio,"grade":grade,"captionStyle":caption,"fill":true,
+        "captions":false,"removePauses":false,"model":"whisper-base","bitrateKbps":18000}))
+}
+
+/// Create a separate, editable sequence from a local authorised source. Import,
+/// sequence creation and profile application roll back together on failure.
+/// Caption recognition is intentionally a follow-up: a missing model never
+/// discards footage or reports captions that weren't made.
+pub(super) fn prepare_content(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = p["path"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| EngineError::Other("Choose a local video file".into()))?;
+    let name = p["name"].as_str().filter(|v| !v.trim().is_empty()).unwrap_or("Content clip");
+    let profile = &p["profile"];
+    if profile["version"].as_u64() != Some(1) { return Err(EngineError::Other("Unsupported content profile".into())); }
+    let width = profile["width"].as_u64().filter(|v| (16..=8192).contains(v)).ok_or_else(|| EngineError::Other("Invalid profile width".into()))?;
+    let height = profile["height"].as_u64().filter(|v| (16..=8192).contains(v)).ok_or_else(|| EngineError::Other("Invalid profile height".into()))?;
+    let fps = profile["fps"].as_f64().filter(|v| v.is_finite() && (1.0..=120.0).contains(v)).ok_or_else(|| EngineError::Other("Invalid profile frame rate".into()))?;
+    let read_track = |key: &str| -> Result<Option<TrackItem>> {
+        if profile[key].is_null() { Ok(None) } else {
+            serde_json::from_value(profile[key].clone()).map(Some).map_err(|e| EngineError::Other(format!("Invalid {key} profile: {e}")))
+        }
+    };
+    let video = read_track("video")?;
+    let audio = read_track("audio")?;
+    let style: Option<filmcraft_project::CaptionStyle> = if profile["captionStyle"].is_null() { None } else {
+        Some(serde_json::from_value(profile["captionStyle"].clone()).map_err(|e| EngineError::Other(e.to_string()))?)
+    };
+    let start = p["startSeconds"].as_f64().unwrap_or(0.0);
+    let end = p["endSeconds"].as_f64();
+    if !start.is_finite() || start < 0.0 || end.is_some_and(|e| !e.is_finite() || e <= start) {
+        return Err(EngineError::Other("Invalid highlight range".into()));
+    }
+    let (item, sequence) = s.edit_group("Prepare Content Clip", |s| {
+        let imported = s.execute("file.import", json!({"paths":[path]}))?;
+        let item = imported["items"].as_array().and_then(|v| v.first()).and_then(Value::as_u64)
+            .ok_or_else(|| EngineError::Other("Could not import this video".into()))?;
+        let item_id = filmcraft_project::ItemId(item);
+        let pi = s.project.item(item_id).ok_or_else(|| EngineError::Other("Imported item is unavailable".into()))?;
+        if !pi.has_video() { return Err(EngineError::Other("Choose a video source".into())); }
+        let has_audio = pi.has_audio();
+        let duration = pi.duration();
+        let base = crate::media_start(&s.project, item_id);
+        let start_tick = Tick::from_seconds_f64(start);
+        let end_tick = end.map(Tick::from_seconds_f64).unwrap_or(duration);
+        if start_tick >= end_tick || end_tick > duration {
+            return Err(EngineError::Other("Highlight range is outside the video".into()));
+        }
+        let seq = s.execute("file.newSequence", json!({"name":name,"width":width,"height":height,"fps":fps,"video":3,"audio":3}))?;
+        let sequence = seq["sequence"].as_u64().ok_or(EngineError::NoSequence)?;
+        s.execute("timeline.place", json!({"item":item,"track":"V1","audioTrack":"A1","audio":has_audio,
+            "time":0,"sourceIn":(base + start_tick).0,"duration":(end_tick-start_tick).0}))?;
+        let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+        let clips: Vec<_> = q.all_tracks().flat_map(|t| t.items.iter().map(move |i| (t.kind, i.id))).collect();
+        let picture: Vec<_> = clips.iter().filter(|(k, _)| *k == TrackKind::Video).map(|(_, id)| id.0).collect();
+        if picture.is_empty() { return Err(EngineError::Other("No video was placed".into())); }
+        if video.is_none() {
+            s.execute(if profile["fill"].as_bool().unwrap_or(true) {"clip.fillFrame"} else {"clip.fitToFrame"}, json!({"clips":picture}))?;
+        }
+        let mut replacements = Vec::new();
+        let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+        for (kind, id) in clips {
+            let src = if kind == TrackKind::Video { video.as_ref() } else { audio.as_ref() };
+            if let Some(src) = src {
+                let (_, before) = q.find_item(id).ok_or_else(|| EngineError::Other("Prepared clip is unavailable".into()))?;
+                let mut dst = before.clone();
+                apply(src, &mut dst, crate::media_start(&s.project, before.item), crate::media_duration(&s.project, &s.media, before.item))?;
+                replacements.push((id, dst));
+            }
+        }
+        if !replacements.is_empty() {
+            s.edit_sequence("Apply Content Profile", |q, _, _| {
+                for (id, dst) in replacements {
+                    let (_, it) = q.find_item_mut(id).ok_or_else(|| EngineError::Other("Prepared clip is unavailable".into()))?;
+                    *it = dst;
+                }
+                Ok(())
+            })?;
+        }
+        if !profile["grade"].is_null() {
+            s.execute("lumetri.applyProfile", json!({"clips":picture,"profile":profile["grade"]}))?;
+        }
+        Ok((item, sequence))
+    })?;
+    let mut warning = String::new();
+    let mut captions = false;
+    let make_captions = profile["captions"].as_bool().unwrap_or(false);
+    let remove_pauses = profile["removePauses"].as_bool().unwrap_or(false);
+    if make_captions || remove_pauses {
+        let model = profile["model"].as_str().unwrap_or("whisper-base");
+        let result = s.execute("transcript.generate", json!({"items":[item],"model":model}))
+            .and_then(|_| {
+                if remove_pauses {
+                    s.execute("transcript.removePauses", json!({"minSeconds":1.0,"keepSeconds":0.15}))?;
+                }
+                if make_captions {
+                    s.execute("transcript.createCaptions", json!({"name":"Content Captions"}))
+                } else { Ok(Value::Null) }
+            });
+        match result {
+            Ok(v) => {
+                captions = v["captions"].as_u64().unwrap_or_default() > 0;
+                if make_captions && !captions {
+                    warning = "Timeline prepared; no speech captions were found".into();
+                }
+                if captions && let Some(style) = style {
+                    if let Err(e) = s.edit_sequence("Apply Content Caption Style", |q, _, _| {
+                        if let Some(track) = q.caption_tracks.first_mut() { track.style = style; }
+                        Ok(())
+                    }) { warning = e.to_string(); }
+                }
+            }
+            Err(e) => warning = format!("Timeline prepared; speech processing could not finish: {e}"),
+        }
+    }
+    Ok(json!({"sequence":sequence,"item":item,"captionsCreated":captions,"warning":warning}))
+}
+
+#[cfg(test)]
+mod content_studio_tests {
+    use super::*;
+
+    #[test]
+    fn content_studio_builds_editable_sequence_and_rejects_bad_range() {
+        let dir = crate::media_test_util::tmp_dir("content-studio");
+        let file = dir.join("capture.mov");
+        crate::media_test_util::make_movie(&file, filmcraft_media::DemoScene::Dunes, 64, 36, 24);
+        let mut session = Session::default();
+        let profile = json!({"version":1,"width":360,"height":640,"fps":24.0,"fill":true,"captions":false});
+        let request = json!({"path":file.to_string_lossy(),"profile":profile,"name":"Review clip","startSeconds":0.25,"endSeconds":0.75});
+        let r = session.execute("content.prepareClip", request.clone()).unwrap();
+        assert!(r["sequence"].as_u64().is_some());
+        assert_eq!(r["captionsCreated"], false);
+        let q = session.active_sequence().unwrap();
+        assert_eq!((q.settings.width,q.settings.height),(360,640));
+        let video = &q.video_tracks[0].items[0];
+        let audio = &q.audio_tracks[0].items[0];
+        assert_eq!(video.source_in, Tick::from_seconds_f64(0.25));
+        assert_eq!(video.duration, Tick::from_seconds_f64(0.5));
+        assert_eq!(video.link, audio.link);
+        assert_eq!(audio.start, video.start);
+        assert!(video.link.is_some());
+        let before = session.project.to_json();
+        let mut invalid = request;
+        invalid["endSeconds"] = json!(3000.0);
+        assert!(session.execute("content.prepareClip", invalid).is_err());
+        assert_eq!(session.project.to_json(), before);
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

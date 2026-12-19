@@ -42,6 +42,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'HUD host build failed' }
           $p = Start-Process -FilePath "$env:RUNNER_TEMP/UfcHudHost/UfcHudHost.exe" -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw 'HUD host manifest smoke test failed' }
+      - name: Test Content Studio bridge protocol
+        shell: pwsh
+        run: |
+          $info = [System.Diagnostics.ProcessStartInfo]::new()
+          $info.FileName = "$env:RUNNER_TEMP/UfcHudHost/UfcHudHost.exe"
+          $info.ArgumentList.Add('--content-bridge')
+          $info.ArgumentList.Add("$env:RUNNER_TEMP/ContentStudioSmoke")
+          $info.UseShellExecute = $false
+          $info.RedirectStandardInput = $true
+          $info.RedirectStandardOutput = $true
+          $info.CreateNoWindow = $true
+          $process = [System.Diagnostics.Process]::Start($info)
+          $process.StandardInput.WriteLine('{"op":"status"}')
+          $process.StandardInput.Close()
+          $reply = $process.StandardOutput.ReadToEnd() | ConvertFrom-Json
+          $process.WaitForExit()
+          if ($process.ExitCode -ne 0 -or !$reply.ok -or $reply.result.Count -ne 6) { throw 'Content Studio bridge smoke test failed' }
+          if ($reply.result | Where-Object connected) { throw 'Unexpected account in isolated test directory' }
       - name: Rust toolchain
         shell: pwsh
         run: |
@@ -75,6 +93,12 @@ jobs:
       - name: Test clip edit settings clipboard
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib edit_settings_ --target x86_64-pc-windows-msvc
+      - name: Test Content Studio timeline preparation
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-engine --lib content_studio_ --target x86_64-pc-windows-msvc
+      - name: Test Content Studio profile and queue persistence
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-ui-egui --lib content_studio_ --target x86_64-pc-windows-msvc
       - name: Test named timeline groups and transfers
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib named_groups_ --target x86_64-pc-windows-msvc
