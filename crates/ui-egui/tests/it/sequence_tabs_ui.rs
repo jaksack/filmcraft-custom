@@ -173,15 +173,20 @@ fn edit_settings_timeline_copy_prompt_and_paste_grouped_adjustment_layers() {
     d.exec("edit.undo", json!({}));
     assert_eq!(read(&mut d, ids[0]), before[0]);
 
-    // Right-click another already-selected member: that member becomes the next copy source.
+    // Right-click isolates exactly the clicked member while retaining its group membership.
+    // Copy that one clip, then use a normal left-click to select its entire group for paste.
     d.ok("ui.click", json!({"id":format!("timeline.clip.{}", ids[2]),"button":"right"}));
     d.frames(3);
-    assert_eq!(d.app().session.grouped_edit_settings_source().map(|c| c.0), Some(ids[2]));
+    assert_eq!(d.app().session.state.selection, vec![filmcraft_engine::project::ClipId(ids[2])]);
+    assert_eq!(read(&mut d, ids[2]).group, before[2].group);
     assert!(d.has("timeline.clipMenu.edit.copyEditSettings"));
     assert!(d.app().session.is_enabled("edit.copyEditSettings"));
     d.click("timeline.clipMenu.edit.copyEditSettings");
+    assert_eq!(d.app().session.state.selection, vec![filmcraft_engine::project::ClipId(ids[2])]);
+    d.click(&format!("timeline.clip.{}", ids[2]));
     assert_eq!(d.app().session.state.selection.len(), 3);
     assert_eq!(d.app().session.grouped_edit_settings_source().map(|c| c.0), Some(ids[2]));
+    assert!(d.app().session.is_enabled("edit.pasteEditSettings"));
     d.click("timeline.edit.pasteEditSettings");
     assert_eq!(read(&mut d, ids[1]).effects, before[2].effects, "right-click copied the third member, not the previously clicked second");
 }

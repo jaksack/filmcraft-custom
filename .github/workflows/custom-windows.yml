@@ -75,12 +75,12 @@ jobs:
       - name: Test clip edit settings clipboard
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib edit_settings_ --target x86_64-pc-windows-msvc
-      - name: Test edit settings timeline UI
-        shell: pwsh
-        run: cargo test --release --locked -p filmcraft-ui-egui --test it edit_settings_timeline_copy_prompt_and_paste --target x86_64-pc-windows-msvc
       - name: Test named timeline groups and transfers
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib named_groups_ --target x86_64-pc-windows-msvc
+      - name: Test edit settings timeline UI
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-ui-egui --test it edit_settings_timeline_copy_prompt_and_paste --target x86_64-pc-windows-msvc
       - name: Test named group dialogs
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-ui-egui --test it named_groups_timeline_dialogs_ --target x86_64-pc-windows-msvc
