@@ -178,7 +178,7 @@ internal sealed class ContentBridge(string root)
         account["token"] = Need(token, "access_token");
         string refresh = Text(token, "refresh_token");
         if (refresh.Length > 0) account["refresh"] = refresh;
-        long seconds = token["expires_in"]?.GetValue<long>() ?? 3600;
+        long seconds = long.TryParse(Text(token,"expires_in"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var expiry) ? expiry : 3600;
         account["expires"] = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(seconds, 30, 86400 * 90)).ToUnixTimeSeconds();
     }
     private async Task<object> ConnectTwitch(JsonObject request)
@@ -590,13 +590,103 @@ internal sealed class ContentBridge(string root)
         }
         throw new Friendly("OBS has not reported a new replay yet. Check its recording folder.");
     }
+    private const string KickRedirect = "http://localhost:47831/callback";
+    // Per-profile developer registration: no shared client secret in the installer.
+    // Authorize only user:read via the registered loopback callback and PKCE.
+    private async Task<object> ConnectKickBrowser(JsonObject request)
+    {
+        var client = Need(request,"clientId").Trim();
+        var secret = Need(request,"clientSecret").Trim();
+        var verifier = Base64Url(RandomNumberGenerator.GetBytes(48));
+        var state = Base64Url(RandomNumberGenerator.GetBytes(32));
+        var listener = new TcpListener(IPAddress.Loopback,47831);
+        try { listener.Start(); }
+        catch (SocketException) { throw new Friendly("KICK callback port 47831 is in use. Close other apps using that port and try again."); }
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        string code="";
+        try
+        {
+            Open("https://id.kick.com/oauth/authorize?" + Query(("client_id",client),("redirect_uri",KickRedirect),
+                ("response_type","code"),("scope","user:read"),("state",state),
+                ("code_challenge",Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))),("code_challenge_method","S256")));
+            while (code.Length==0)
+            {
+                using var tcp=await listener.AcceptTcpClientAsync(cts.Token);
+                using var stream=tcp.GetStream();
+                byte[] bytes=new byte[16384];
+                int n=0;
+                while(n<bytes.Length){
+                    int read=await stream.ReadAsync(bytes.AsMemory(n,Math.Min(1024,bytes.Length-n)),cts.Token);
+                    if(read==0)break;
+                    n+=read;
+                    if(Encoding.ASCII.GetString(bytes,0,n).Contains("\r\n\r\n",StringComparison.Ordinal))break;
+                }
+                var parts=Encoding.ASCII.GetString(bytes,0,n).Split("\r\n")[0].Split(' ');
+                if(parts.Length>=3&&parts[0]=="GET"&&parts[1].StartsWith("/callback?",StringComparison.Ordinal)&&
+                    Uri.TryCreate("http://localhost:47831"+parts[1],UriKind.Absolute,out var uri)&&uri.AbsolutePath=="/callback"){
+                    var values=uri.Query.TrimStart('?').Split('&').Select(x=>x.Split('=',2)).Where(x=>x.Length==2)
+                        .GroupBy(x=>Uri.UnescapeDataString(x[0])).ToDictionary(g=>g.Key,g=>Uri.UnescapeDataString(g.First()[1]));
+                    if(values.TryGetValue("state",out var received)&&received==state){
+                        if(values.ContainsKey("error"))throw new Friendly("KICK authorisation was declined.");
+                        if(values.TryGetValue("code",out var receivedCode))code=receivedCode;
+                    }
+                }
+                string body=code.Length>0?"JackCraft received KICK authorisation. You can close this tab.":"Not a valid JackCraft authorisation callback.";
+                string reply="HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "+Encoding.UTF8.GetByteCount(body)+"\r\n\r\n"+body;
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(reply),cts.Token);
+            }
+        }
+        catch(OperationCanceledException){throw new Friendly("KICK authorisation timed out.");}
+        finally {listener.Stop();}
+        var token=await Form("https://id.kick.com/oauth/token",("client_id",client),("client_secret",secret),
+            ("code",code),("code_verifier",verifier),("redirect_uri",KickRedirect),("grant_type","authorization_code"));
+        var a=new JsonObject{["client"]=client,["secret"]=secret};
+        TokenFields(a,token);
+        var who=await Get("https://api.kick.com/public/v1/users",Need(a,"token"));
+        var me=Array(who,"data").FirstOrDefault()??throw new Friendly("KICK returned no connected user.");
+        a["id"]=NumericId(Need(me,"user_id"));a["name"]=Need(me,"name");
+        Save("kick",a);return Status();
+    }
+    private async Task<object> VerifyAccount(string provider)
+    {
+        var a=Account(provider);
+        switch(provider){
+            case "twitch": await ValidTwitch();break;
+            case "youtube":
+                a=await ValidYouTube();
+                var channels=await Get("https://youtube.googleapis.com/youtube/v3/channels?part=snippet&mine=true",Need(a,"token"));
+                if(!Array(channels,"items").Any(x=>Text(x,"id")==Need(a,"id")))throw new Friendly("YouTube account does not match the saved channel. Reconnect.");
+                break;
+            case "instagram":
+            case "facebook":
+                bool ig=provider=="instagram";
+                var me=await Get((ig?"https://graph.instagram.com/":"https://graph.facebook.com/")+MetaVersion+"/me?fields="+(ig?"user_id,username":"id,name"),Need(a,"token"));
+                if(Text(me,ig?"user_id":"id")!=Need(a,"id"))throw new Friendly("Meta account does not match the saved account. Reconnect.");
+                break;
+            case "obs":
+                using(var cts=new CancellationTokenSource(TimeSpan.FromSeconds(15))){
+                    using var socket=await ObsSocket(a,cts.Token);await ObsRequest(socket,"GetVersion",cts.Token);
+                }
+                break;
+            case "kick":
+                if(a["expires"]?.GetValue<long>() is long exp&&exp<=DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds()){
+                    var token=await Form("https://id.kick.com/oauth/token",("client_id",Need(a,"client")),("client_secret",Need(a,"secret")),("refresh_token",Need(a,"refresh")),("grant_type","refresh_token"));
+                    TokenFields(a,token);Save("kick",a);
+                }
+                var users=await Get("https://api.kick.com/public/v1/users",Need(a,"token"));
+                if(!Array(users,"data").Any(x=>Text(x,"user_id")==Need(a,"id")))throw new Friendly("KICK account does not match the saved account. Reconnect.");
+                break;
+            default:throw new Friendly("Unsupported account.");
+        }
+        return new {message=provider+" connection verified for "+Text(a,"name")+". No content was posted."};
+    }
     private async Task<object> ConnectKick(JsonObject request)
     {
         // KICK currently exposes channel/user metadata but not a public clip/VOD downloader.
         string token=Need(request,"token");
         var data=await Get("https://api.kick.com/public/v1/users",token);
         var me=Array(data,"data").FirstOrDefault()??throw new Friendly("KICK returned no connected user.");
-        Save("kick",new JsonObject { ["id"]=Text(me,"user_id"),["name"]=Text(me,"name"),["token"]=token });
+        Save("kick",new JsonObject { ["id"]=NumericId(Need(me,"user_id")),["name"]=Need(me,"name"),["token"]=token });
         return Status();
     }
     private async Task<object> Dispatch(JsonObject r)
@@ -613,6 +703,8 @@ internal sealed class ContentBridge(string root)
             case "connect_instagram": return await ConnectMeta("instagram",r);
             case "connect_facebook": return await ConnectMeta("facebook",r);
             case "connect_kick": return await ConnectKick(r);
+            case "connect_kick_browser": return await ConnectKickBrowser(r);
+            case "verify_account": return await VerifyAccount(Need(r,"provider"));
             case "connect_obs": return await ConnectObs(r);
             case "save_replay": return await SaveReplay();
             case "publish_youtube": return await PublishYouTube(r);

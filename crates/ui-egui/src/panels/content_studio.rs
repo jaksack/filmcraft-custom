@@ -36,6 +36,45 @@ mod desktop {
         json!({"version":1,"width":1080,"height":1920,"fps":60.0,"fill":true,
             "captions":false,"removePauses":false,"model":"whisper-base","bitrateKbps":18000})
     }
+    // The legacy/default profile stays at its original location. No credentials,
+    // downloads or project links are copied or moved on migration.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct SocialProfile { id:String, name:String }
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct SocialCatalog { version:u32, active:String, profiles:Vec<SocialProfile> }
+    impl Default for SocialCatalog {
+        fn default()->Self { Self{version:1,active:"legacy".into(),profiles:vec![SocialProfile{id:"legacy".into(),name:"My Socials".into()}]} }
+    }
+    fn profile_id_valid(id:&str)->bool { id=="legacy" || (!id.is_empty() && id.len()<=64 && id.bytes().all(|c|c.is_ascii_digit())) }
+    fn profile_name_valid(name:&str)->bool { !name.trim().is_empty() && name.chars().count()<=100 && !name.chars().any(char::is_control) }
+    fn valid_catalog(c:&SocialCatalog)->bool {
+        if c.version!=1 || c.profiles.is_empty() || !c.profiles.iter().any(|p|p.id==c.active) {return false;}
+        let mut ids=std::collections::HashSet::new();let mut names=std::collections::HashSet::new();
+        c.profiles.iter().all(|p|profile_id_valid(&p.id)&&profile_name_valid(&p.name)&&ids.insert(p.id.as_str())&&names.insert(p.name.trim().to_lowercase()))
+        && ids.contains("legacy")
+    }
+    fn profile_dir(home:&Path,id:&str)->PathBuf{
+        if id=="legacy" { home.to_path_buf() } else {home.join("Social Profiles").join(id)}
+    }
+    fn load_catalog(home:&Path)->Result<SocialCatalog,String>{
+        let path=home.join("social-profiles.json");
+        if !path.exists(){return Ok(SocialCatalog::default());}
+        if fs::metadata(&path).map_err(|e|e.to_string())?.len()>MAX_MANIFEST {return Err("Social profile catalog is too large".into());}
+        let c:SocialCatalog=serde_json::from_slice(&fs::read(path).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        if !valid_catalog(&c){return Err("Invalid social profile catalog; existing accounts were kept".into());}
+        Ok(c)
+    }
+    fn save_catalog(home:&Path,c:&SocialCatalog)->Result<(),String>{
+        if !valid_catalog(c){return Err("Invalid social profile names or IDs".into());}
+        fs::create_dir_all(home).map_err(|e|e.to_string())?;
+        let bytes=serde_json::to_vec_pretty(c).map_err(|e|e.to_string())?;
+        if bytes.len() as u64>MAX_MANIFEST{return Err("Social profile catalog is too large".into());}
+        let tmp=home.join("social-profiles.json.tmp");
+        let mut file=fs::File::create(&tmp).map_err(|e|e.to_string())?;
+        file.write_all(&bytes).and_then(|()|file.sync_all()).map_err(|e|e.to_string())?;
+        drop(file);
+        fs::rename(tmp,home.join("social-profiles.json")).map_err(|e|e.to_string())
+    }
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
     #[serde(default)]
     struct Entry {
@@ -55,12 +94,12 @@ mod desktop {
     #[serde(default)]
     struct Data {
         entries:Vec<Entry>, recipes:Vec<Recipe>, jobs:Vec<PublishJob>, watch_folder:String,
-        auto_watch:bool, auto_twitch:bool, twitch_days:u32, active_recipe:usize,
+        auto_watch:bool, auto_twitch:bool, twitch_days:u32, active_recipe:usize, tiktok_handle:String,
     }
     impl Default for Data {
         fn default() -> Self {
             Self { entries:Vec::new(), recipes:vec![Recipe{name:"Vertical 1080 × 1920".into(), profile:default_recipe()}],
-                jobs:Vec::new(),watch_folder:String::new(),auto_watch:false,auto_twitch:false,twitch_days:7,active_recipe:0 }
+                jobs:Vec::new(),watch_folder:String::new(),auto_watch:false,auto_twitch:false,twitch_days:7,active_recipe:0,tiktok_handle:String::new() }
         }
     }
     fn load_data(base:&Path) -> Result<Data,String> {
@@ -123,10 +162,12 @@ mod desktop {
     struct PendingExport { id:u64, path:String }
     #[derive(Clone)]
     struct State {
+        home:PathBuf, catalog:SocialCatalog, catalog_ok:bool, social_name:String,
         base:PathBuf, data:Data, blocked:bool, dirty:bool,
         task:Option<Task>, export:Option<PendingExport>, account_status:Value, vods:Vec<Value>,
         tab:usize, message:String, selected:String, search:String, source:String,
         profile_name:String, twitch_client:String, token:String, meta_provider:String, page_id:String,
+        kick_client:String, kick_secret:String,
         obs_password:String, obs_port:u32, vod_id:String, vod_title:String, vod_end:i32, vod_duration:i32,
         start:f64, end:f64, use_range:bool, publish_path:String, title:String, description:String,
         privacy:String, schedule:String, made_for_kids:bool, destinations:[bool;4], acknowledged:bool,
@@ -134,19 +175,39 @@ mod desktop {
         want_status:bool,
     }
     impl State {
-        fn new(base:PathBuf)->Self {
-            let (data,blocked,message)=match load_data(&base) {
+        fn new(home:PathBuf)->Self {
+            let (catalog,catalog_ok,catalog_error)=match load_catalog(&home){
+                Ok(c)=>(c,true,String::new()),
+                Err(e)=>(SocialCatalog::default(),false,format!("Social profile catalog could not be read: {e}")),
+            };
+            let base=profile_dir(&home,&catalog.active);
+            let (data,blocked,message)=if !catalog_ok{(Data::default(),true,catalog_error)}else{match load_data(&base) {
                 Ok(data)=>(data,false,String::new()),
                 Err(e)=>(Data::default(),true,format!("Library could not be read; original file kept: {e}")),
-            };
-            Self{base,data,blocked,dirty:false,task:None,export:None,account_status:Value::Null,vods:Vec::new(),
+            }};
+            Self{home,catalog,catalog_ok,social_name:String::new(),base,data,blocked,dirty:false,task:None,export:None,account_status:Value::Null,vods:Vec::new(),
                 tab:0,message,selected:String::new(),search:String::new(),source:"Local".into(),profile_name:String::new(),
-                twitch_client:String::new(),token:String::new(),meta_provider:"instagram".into(),page_id:String::new(),
+                twitch_client:String::new(),token:String::new(),meta_provider:"instagram".into(),page_id:String::new(),kick_client:String::new(),kick_secret:String::new(),
                 obs_password:String::new(),obs_port:4455,vod_id:String::new(),vod_title:String::new(),vod_end:30,vod_duration:30,
                 start:0.0,end:30.0,use_range:false,publish_path:String::new(),title:String::new(),description:String::new(),
                 privacy:"private".into(),schedule:String::new(),made_for_kids:false,destinations:[true,false,false,false],acknowledged:false,
                 approve_all:false,publish_all:false,last_watch:Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),last_sync:Instant::now().checked_sub(Duration::from_secs(180)).unwrap_or_else(Instant::now),
                 want_status:true}
+        }
+        fn can_switch(&self)->bool{self.catalog_ok&&self.task.is_none()&&self.export.is_none()&&!self.publish_all}
+        fn active_social_name(&self)->&str{
+            self.catalog.profiles.iter().find(|p|p.id==self.catalog.active).map(|p|p.name.as_str()).unwrap_or("My Socials")
+        }
+        fn change_social(&mut self, next:SocialCatalog){
+            if !self.can_switch(){self.message="Finish the current account, export or publishing operation before switching profiles.".into();return;}
+            self.persist();
+            if self.dirty{self.message="Save the current profile before switching.".into();return;}
+            if let Err(e)=save_catalog(&self.home,&next){self.message=format!("Could not save social profiles: {e}");return;}
+            let tab=self.tab;
+            let mut state=Self::new(self.home.clone());
+            state.tab=tab;
+            if !state.blocked {state.message=format!("Switched to {}. Only this profile's accounts and queue are active.",state.active_social_name());}
+            *self=state;
         }
         fn recipe(&self) -> Recipe { self.data.recipes.get(self.data.active_recipe).cloned().unwrap_or_else(||Recipe{name:"Vertical 1080 × 1920".into(),profile:default_recipe()}) }
         fn account(&self, provider:&str)->Option<(String,String)> {
@@ -179,8 +240,10 @@ mod desktop {
     }
     fn read_state(ctx:&egui::Context)->Option<State> {ctx.data(|d|d.get_temp::<State>(key()))}
     fn write_state(ctx:&egui::Context, mut state:State){state.persist();ctx.data_mut(|d|d.insert_temp(key(),state));}
-    fn modify(ctx:&egui::Context,f:impl FnOnce(&mut State)) {
-        if let Some(mut state)=read_state(ctx){f(&mut state);write_state(ctx,state);}
+    fn modify(ctx:&egui::Context,owner:&Path,f:impl FnOnce(&mut State)) {
+        if let Some(mut state)=read_state(ctx){
+            if state.base==owner && !state.blocked {f(&mut state);write_state(ctx,state);}
+        }
     }
     fn bridge(base:PathBuf, request:Value)->Result<Value,String> {
         let exe=std::env::current_exe().map_err(|e|e.to_string())?;
@@ -269,7 +332,7 @@ mod desktop {
     pub(crate) fn poll(app:&mut FilmcraftApp,ctx:&egui::Context) {
         let mut state=match read_state(ctx){
             Some(s)=>s,
-            None=>{let Ok(base)=root() else{return;};if !base.join("studio.json").exists(){return;}State::new(base)}
+            None=>{let Ok(base)=root() else{return;};if !base.join("studio.json").exists()&&!base.join("social-profiles.json").exists(){return;}State::new(base)}
         };
         if let Some(task)=state.task.clone(){
             let result=match task.result.lock(){Ok(mut slot)=>slot.take(),Err(_)=>Some(Err("Content Studio worker failed.".into()))};
@@ -312,9 +375,9 @@ mod desktop {
     fn task_button(app:&mut FilmcraftApp,ui:&mut Ui,state:&mut State,id:&str,label:&str,request:Value){
         if button(app,ui,id,label,state.task.is_none()&&!state.blocked){start_task(state,ui.ctx(),request,None);}
     }
-    fn pick_files(app:&mut FilmcraftApp,ctx:egui::Context,source:String){
+    fn pick_files(app:&mut FilmcraftApp,ctx:egui::Context,source:String,owner:PathBuf){
         app.pick_ui(FileDialog::open_files(MEDIA_EXTS),move |_,paths|{
-            modify(&ctx,|s|{
+            modify(&ctx,&owner,|s|{
                 let mut added=0;let mut error=String::new();
                 for p in paths{match insert_local(&mut s.data,Path::new(&p),&source){Ok(true)=>added+=1,Ok(false)=>{},Err(e)=>error=e}}
                 s.dirty|=added>0;s.message=format!("Added {added} videos. {error}");
@@ -336,13 +399,63 @@ mod desktop {
             Err(e)=>{s.message=e.to_string();}
         }
     }
+    fn social_profiles(app:&mut FilmcraftApp,ui:&mut Ui,s:&mut State){
+        let can_switch=s.can_switch();
+        let mut selected=s.catalog.active.clone();
+        ui.horizontal_wrapped(|ui|{
+            ui.strong(tl!("Social account profile"));
+            ui.add_enabled_ui(can_switch,|ui|{
+                egui::ComboBox::from_id_salt("content-social-profile").selected_text(s.active_social_name()).show_ui(ui,|ui|{
+                    for p in &s.catalog.profiles{ui.selectable_value(&mut selected,p.id.clone(),&p.name);}
+                });
+            });
+        });
+        if selected!=s.catalog.active && can_switch{
+            let mut next=s.catalog.clone();next.active=selected;s.change_social(next);
+        }
+        ui.collapsing(tl!("Manage social account profiles"),|ui|{
+            ui.label(tl!("Each profile has its own connected accounts, inbox, editing profiles, publishing queue and watch folder. Only the selected profile runs background operations."));
+            ui.label(tl!("Profile name"));ui.text_edit_singleline(&mut s.social_name);
+            let name=s.social_name.trim().to_owned();
+            let available=profile_name_valid(&name)&&!s.catalog.profiles.iter().any(|p|p.name.eq_ignore_ascii_case(&name));
+            ui.horizontal_wrapped(|ui|{
+                if button(app,ui,"content.social.create",tl!("Add and switch to new profile"),available&&s.can_switch()){
+                    let mut next=s.catalog.clone();let id=now_id();
+                    if next.profiles.iter().any(|p|p.id==id){s.message="Profile ID collision. Try again.".into();return;}
+                    next.profiles.push(SocialProfile{id:id.clone(),name:name.clone()});next.active=id;
+                    s.change_social(next);
+                    if !s.blocked{s.tab=5;}
+                }
+                if button(app,ui,"content.social.rename",tl!("Rename active profile"),available&&s.can_switch()){
+                    let mut next=s.catalog.clone();
+                    if let Some(p)=next.profiles.iter_mut().find(|p|p.id==next.active){p.name=name.clone();}
+                    s.change_social(next);
+                }
+            });
+        });
+        if !s.can_switch(){ui.label(tl!("Profile switching is paused while an operation is running or the catalog needs repair."));}
+    }
     fn accounts(app:&mut FilmcraftApp,ui:&mut Ui,s:&mut State){
-        ui.label(tl!("Account credentials are encrypted for this Windows user. Setup uses official platform developer applications."));
+        ui.label(tl!("Connect accounts for the active social profile only. Credentials stay encrypted on this Windows user’s PC; no credentials are included in projects or builds."));
+        ui.label(tl!("All platforms are optional and independent. Leave unused fields blank; connect only the services you want. No minimum number of accounts is required."));
+        ui.label(tl!("Create a separate profile first for another person. The account owner must approve browser sign-in and access permissions."));
+        ui.collapsing(tl!("Account setup guide"),|ui|{
+            ui.label(tl!("Twitch: register a public developer app; redirect URL http://localhost. Copy its Client ID below and authorize your broadcaster account."));
+            ui.label(tl!("YouTube: enable YouTube Data API v3, configure the OAuth consent audience, add the channel owner as a test user if required, then create a Desktop app OAuth client and download its JSON. Testing grants may expire after 7 days."));
+            ui.hyperlink_to(tl!("Enable YouTube Data API v3"),"https://console.cloud.google.com/apis/library/youtube.googleapis.com");
+            ui.hyperlink_to(tl!("Configure Google OAuth audience"),"https://console.cloud.google.com/auth/audience");
+            ui.label(tl!("Instagram: use Instagram API with Instagram Login and a professional creator or business account. Generate a token authorized for profile access and content publishing in the Meta app dashboard."));
+            ui.label(tl!("Facebook: give the owner Page content permissions, then get a Page access token (not a personal user token) and its Page ID."));
+            ui.hyperlink_to(tl!("Meta Graph API Explorer"),"https://developers.facebook.com/tools/explorer/");
+            ui.label(tl!("KICK: authorize your own registered developer app for user:read, obtain a user access token, then verify it below. Connection is metadata-only in this build."));
+            ui.label(tl!("OBS: use local WebSocket port and password; start Replay Buffer in OBS before saving."));
+        });
         task_button(app,ui,s,"content.accounts.refresh",tl!("Refresh connection status"),json!({"op":"status"}));
         for (provider,title) in [("twitch","Twitch"),("obs","OBS Studio"),("youtube","YouTube"),("instagram","Instagram"),("facebook","Facebook Page"),("kick","KICK")] {
             ui.horizontal_wrapped(|ui|{
                 ui.strong(title);
                 if let Some((_,name))=s.account(provider){ui.label(if name.is_empty(){"Credentials saved".into()}else{name});
+                    task_button(app,ui,s,&format!("content.verify.{provider}"),tl!("Test connection"),json!({"op":"verify_account","provider":provider}));
                     task_button(app,ui,s,&format!("content.disconnect.{provider}"),tl!("Disconnect"),json!({"op":"disconnect","provider":provider}));
                 }else{ui.label(tl!("Not connected"));}
             });
@@ -366,12 +479,26 @@ mod desktop {
         ui.hyperlink_to(tl!("Google Cloud OAuth desktop client setup"),"https://console.cloud.google.com/apis/credentials");
         ui.label(tl!("Enable YouTube Data API v3, create a Desktop app OAuth client and download its JSON. Sign in through the browser."));
         if button(app,ui,"content.connect.youtube",tl!("Choose desktop OAuth JSON and connect"),s.task.is_none()){
-            let ctx=ui.ctx().clone();
+            let ctx=ui.ctx().clone();let owner=s.base.clone();
             app.pick_ui(FileDialog::open_file("Google Desktop OAuth client",&["json"]),move |_,paths|{
-                if let Some(path)=paths.first(){modify(&ctx,|s|{start_task(s,&ctx,json!({"op":"connect_youtube","clientFile":path}),None);});}
+                if let Some(path)=paths.first(){modify(&ctx,&owner,|s|{start_task(s,&ctx,json!({"op":"connect_youtube","clientFile":path}),None);});}
             });
         }
-        ui.separator();ui.heading(tl!("Meta and KICK developer connections"));
+        ui.separator();ui.heading(tl!("KICK"));
+        ui.hyperlink_to(tl!("Register a KICK developer app"),"https://kick.com/settings/developer");
+        ui.label(tl!("Register this exact redirect URL for the local browser sign-in:"));
+        ui.horizontal_wrapped(|ui|{
+            ui.monospace("http://localhost:47831/callback");
+            if ui.button(tl!("Copy redirect URL")).clicked(){ui.ctx().copy_text("http://localhost:47831/callback".into());}
+        });
+        ui.label(tl!("Client ID"));ui.text_edit_singleline(&mut s.kick_client);
+        ui.add(egui::TextEdit::singleline(&mut s.kick_secret).password(true).hint_text(tl!("Developer app client secret (kept local)")));
+        if button(app,ui,"content.connect.kick.browser",tl!("Connect KICK in browser"),!s.kick_client.trim().is_empty()&&!s.kick_secret.trim().is_empty()&&s.task.is_none()){
+            let client=s.kick_client.trim().to_owned();let secret=std::mem::take(&mut s.kick_secret);
+            start_task(s,ui.ctx(),json!({"op":"connect_kick_browser","clientId":client,"clientSecret":secret}),None);
+        }
+        ui.label(tl!("KICK currently verifies account identity; native clip/VOD download is not available."));
+        ui.separator();ui.heading(tl!("Meta and manual token connections"));
         ui.label(tl!("Use an authorised professional Instagram token, Facebook Page token, or KICK user token from the official developer portal. Tokens are not written to the project."));
         ui.hyperlink_to(tl!("Meta developer tools"),"https://developers.facebook.com/apps/");
         ui.hyperlink_to(tl!("KICK developer documentation"),"https://docs.kick.com/");
@@ -385,7 +512,8 @@ mod desktop {
             start_task(s,ui.ctx(),json!({"op":format!("connect_{provider}"),"token":token,"pageId":page}),None);
         }
         ui.separator();ui.heading(tl!("TikTok"));
-        ui.label(tl!("Manual publishing handoff for this private studio. Direct Post requires an approved eligible application."));
+        ui.label(tl!("Manual publishing handoff for this private studio. Direct Post requires an approved eligible application. Save the account name to identify which TikTok profile should receive the export."));
+        s.dirty|=ui.add(egui::TextEdit::singleline(&mut s.data.tiktok_handle).hint_text(tl!("TikTok username (optional)"))).changed();
         ui.hyperlink_to(tl!("TikTok upload"),"https://www.tiktok.com/upload");
     }
     fn inbox(app:&mut FilmcraftApp,ui:&mut Ui,s:&mut State){
@@ -407,13 +535,13 @@ mod desktop {
             egui::ComboBox::from_id_salt("content-source").selected_text(&s.source).show_ui(ui,|ui|{
                 for name in ["Local","OBS","Twitch","KICK","YouTube","Instagram","TikTok","Facebook"]{ui.selectable_value(&mut s.source,name.into(),name);}
             });
-            if button(app,ui,"content.inbox.add",tl!("Add authorised video files…"),!s.blocked){pick_files(app,ui.ctx().clone(),s.source.clone());}
+            if button(app,ui,"content.inbox.add",tl!("Add authorised video files…"),!s.blocked){pick_files(app,ui.ctx().clone(),s.source.clone(),s.base.clone());}
         });
         ui.horizontal_wrapped(|ui|{
             if button(app,ui,"content.inbox.watch",tl!("Choose recordings folder…"),!s.blocked){
-                let ctx=ui.ctx().clone();let at=(!s.data.watch_folder.is_empty()).then(||s.data.watch_folder.clone());
+                let ctx=ui.ctx().clone();let owner=s.base.clone();let at=(!s.data.watch_folder.is_empty()).then(||s.data.watch_folder.clone());
                 app.pick_ui(FileDialog::Folder{at},move |_,paths|{
-                    if let Some(path)=paths.first(){modify(&ctx,|s|{s.data.watch_folder=path.clone();s.dirty=true;s.scan();});}
+                    if let Some(path)=paths.first(){modify(&ctx,&owner,|s|{s.data.watch_folder=path.clone();s.dirty=true;s.scan();});}
                 });
             }
             if button(app,ui,"content.inbox.scan",tl!("Scan now"),!s.data.watch_folder.is_empty()){s.scan();}
@@ -560,7 +688,7 @@ mod desktop {
         let mut added=0;let mut refused=0;
         for (i,provider) in ["youtube","instagram","facebook","tiktok"].iter().enumerate(){
             if !s.destinations[i]{continue;}
-            let (account,account_name)=if *provider=="tiktok"{("manual".into(),"Manual TikTok handoff".into())}
+            let (account,account_name)=if *provider=="tiktok"{("manual".into(),if s.data.tiktok_handle.trim().is_empty(){"Manual TikTok handoff".into()}else{format!("TikTok: {}",s.data.tiktok_handle.trim())})}
                 else if let Some((id,name))=s.account(provider){if id.is_empty(){refused+=1;continue;}(id,name)}
                 else{refused+=1;continue;};
             if s.data.jobs.iter().any(|j|j.path.eq_ignore_ascii_case(path)&&j.provider==*provider&&j.account==account){refused+=1;continue;}
@@ -580,9 +708,9 @@ mod desktop {
             if let Some(j)=app.session.jobs.iter().find(|j|j.id==export.id){ui.add(egui::ProgressBar::new(j.progress.fraction() as f32).show_percentage());}
         }
         if button(app,ui,"content.publish.choose",tl!("Choose finished MP4…"),s.export.is_none()){
-            let ctx=ui.ctx().clone();
+            let ctx=ui.ctx().clone();let owner=s.base.clone();
             app.pick_ui(FileDialog::open_file("Rendered MP4",&["mp4"]),move|_,paths|{
-                if let Some(path)=paths.first(){modify(&ctx,|s|{s.publish_path=path.clone();s.acknowledged=false;});}
+                if let Some(path)=paths.first(){modify(&ctx,&owner,|s|{s.publish_path=path.clone();s.acknowledged=false;});}
             });
         }
         ui.label(if s.publish_path.is_empty(){"No rendered video selected"}else{&s.publish_path});
@@ -627,7 +755,7 @@ mod desktop {
                     if button(app,ui,&format!("content.queue.submit.{}",j.id),tl!("Approve and submit"),s.task.is_none()&&!s.blocked){submit_job(s,ui.ctx(),&j.id);}
                     if button(app,ui,&format!("content.queue.remove.{}",j.id),tl!("Remove ready job"),!s.blocked){s.data.jobs.retain(|x|x.id!=j.id);s.dirty=true;}
                 }else if j.status=="manual"{
-                    ui.label(&j.path);ui.hyperlink_to(tl!("Open TikTok to finish upload"),"https://www.tiktok.com/upload");
+                    ui.label(&j.path);ui.label(tl!("Confirm the correct TikTok account in your browser before uploading."));ui.hyperlink_to(tl!("Open TikTok to finish upload"),"https://www.tiktok.com/upload");
                     if button(app,ui,&format!("content.queue.manual.{}",j.id),tl!("Mark manually published"),!s.blocked){
                         if let Some(x)=s.data.jobs.iter_mut().find(|x|x.id==j.id){x.status="manual-published".into();s.dirty=true;}
                     }
@@ -648,8 +776,9 @@ mod desktop {
         let ctx=ui.ctx().clone();
         let mut s=match read_state(&ctx){Some(s)=>s,None=>match root(){Ok(p)=>State::new(p),Err(e)=>{ui.label(e);return;}}};
         ui.heading(tl!("JackCraft Content Studio"));
+        social_profiles(app,&mut ui,&mut s);
         ui.horizontal_wrapped(|ui|{
-            for (index,label) in [tl!("Inbox"),tl!("VODs"),tl!("Profiles"),tl!("Publish"),tl!("Calendar"),tl!("Accounts")].iter().enumerate(){
+            for (index,label) in [tl!("Inbox"),tl!("VODs"),tl!("Edit Profiles"),tl!("Publish"),tl!("Calendar"),tl!("Accounts")].iter().enumerate(){
                 let r=ui.selectable_label(s.tab==index,*label);app.auto.add_response(&format!("content.tab.{index}"),&r,label);
                 if r.clicked(){s.tab=index;}
             }
@@ -669,6 +798,55 @@ mod desktop {
     #[cfg(test)]
     mod tests{
         use super::*;
+        #[test]
+        fn content_studio_social_profiles_isolate_accounts_queues_and_preserve_legacy(){
+            let dir=tempfile::tempdir().unwrap();
+            let home=dir.path();
+            let mut legacy=Data::default();
+            legacy.jobs.push(PublishJob{id:"legacy-job".into(),status:"ready".into(),..Default::default()});
+            save_data(home,&legacy).unwrap();
+            fs::create_dir_all(home.join("Credentials")).unwrap();
+            fs::write(home.join("Credentials/twitch.bin"),b"sentinel fixture").unwrap();
+            let mut s=State::new(home.to_path_buf());
+            assert_eq!(s.active_social_name(),"My Socials");
+            assert_eq!(s.data.jobs.len(),1);
+            let mut next=s.catalog.clone();
+            next.profiles.push(SocialProfile{id:"123".into(),name:"Second profile".into()});
+            next.active="123".into();
+            s.change_social(next);
+            assert_eq!(s.active_social_name(),"Second profile");
+            assert_ne!(s.base,home);
+            assert!(s.data.jobs.is_empty());
+            assert!(s.account("twitch").is_none());
+            assert!(!s.base.join("Credentials/twitch.bin").exists());
+            s.data.jobs.push(PublishJob{id:"second-job".into(),status:"ready".into(),..Default::default()});
+            s.dirty=true;
+            let mut next=s.catalog.clone();next.active="legacy".into();
+            s.change_social(next);
+            assert_eq!(s.data.jobs[0].id,"legacy-job");
+            assert_eq!(fs::read(home.join("Credentials/twitch.bin")).unwrap(),b"sentinel fixture");
+            let reopened=State::new(home.to_path_buf());
+            assert_eq!(reopened.active_social_name(),"My Socials");
+            assert_eq!(load_data(&profile_dir(home,"123")).unwrap().jobs[0].id,"second-job");
+            let mut bad=reopened.catalog.clone();bad.profiles[1].id="../Credentials".into();
+            assert!(save_catalog(home,&bad).is_err());
+        }
+        #[test]
+        fn content_studio_optional_destinations_do_not_block_connected_accounts(){
+            let dir=tempfile::tempdir().unwrap();
+            let file=dir.path().join("review.mp4");fs::write(&file,b"fixture").unwrap();
+            let mut s=State::new(dir.path().to_path_buf());
+            assert!(s.account("twitch").is_none());
+            s.account_status=json!([{"provider":"youtube","connected":true,"id":"test-channel","name":"Fixture channel"},
+                {"provider":"instagram","connected":false},{"provider":"facebook","connected":false}]);
+            s.publish_path=file.to_string_lossy().into_owned();s.title="Fixture".into();
+            s.destinations=[true,true,true,true];s.data.tiktok_handle="fixture-user".into();
+            queue(&mut s);
+            assert_eq!(s.data.jobs.len(),2);
+            assert!(s.data.jobs.iter().any(|j|j.provider=="youtube"&&j.status=="ready"));
+            assert!(s.data.jobs.iter().any(|j|j.provider=="tiktok"&&j.status=="manual"&&j.account_name.contains("fixture-user")));
+            assert!(!s.data.jobs.iter().any(|j|j.provider=="instagram"||j.provider=="facebook"));
+        }
         #[test]
         fn content_studio_local_dedup_and_persistent_profile(){
             let dir=tempfile::tempdir().unwrap();let file=dir.path().join("recording.mp4");fs::write(&file,b"fixture").unwrap();

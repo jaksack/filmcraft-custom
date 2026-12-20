@@ -99,6 +99,23 @@ jobs:
       - name: Test Content Studio profile and queue persistence
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-ui-egui --lib content_studio_ --target x86_64-pc-windows-msvc
+      - name: Verify native transparent MOV decoding
+        shell: pwsh
+        run: cargo test --release --locked -p filmcraft-codecs --lib transparent_mov_ --target x86_64-pc-windows-msvc
+      - name: Test alpha-preserving converter
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'FFmpeg test dependency installation failed' }
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg is unavailable' }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { throw 'FFprobe is unavailable' }
+          $env:JACKCRAFT_REQUIRE_FFMPEG_TEST = '1'
+          cargo test --release --locked -p filmcraft-ui-egui --lib media_converter_ --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Alpha converter tests failed' }
       - name: Test named timeline groups and transfers
         shell: pwsh
         run: cargo test --release --locked -p filmcraft-engine --lib named_groups_ --target x86_64-pc-windows-msvc

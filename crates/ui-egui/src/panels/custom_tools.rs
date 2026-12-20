@@ -394,7 +394,63 @@ mod conversion {
         }
         report.messages.insert(0,format!("Added {count} converted file(s) directly to timeline."));
     }
-    fn convert(exe: &Path, paths: &[String], base: &Path) -> ResultFiles {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ConversionMode { Automatic, PreserveAlpha }
+    #[derive(Debug)]
+    struct StreamProbe { format:String, codec:String, alpha:Option<bool>, tagged_alpha:bool }
+    fn child(exe:&Path)->std::process::Command{
+        let mut cmd=std::process::Command::new(exe);
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        cmd
+    }
+    fn probe_exe(exe:&Path)->PathBuf{
+        let name=if cfg!(windows){"ffprobe.exe"}else{"ffprobe"};
+        if let Some(parent)=exe.parent().filter(|p|!p.as_os_str().is_empty()){
+            let sibling=parent.join(name);
+            if sibling.is_file(){return sibling;}
+        }
+        PathBuf::from(name)
+    }
+    fn probe_json(probe:&Path,args:&[&str],input:Option<&Path>)->Result<Value,String>{
+        let mut cmd=child(probe);
+        cmd.args(args);
+        if let Some(input)=input{cmd.arg(input);}
+        let out=cmd.output().map_err(|e|format!("FFprobe is required for safe alpha detection. Install the complete FFmpeg package or locate it: {e}"))?;
+        if !out.status.success(){return Err(format!("FFprobe could not inspect this file: {}",String::from_utf8_lossy(&out.stderr)));}
+        if out.stdout.len()>16*1024*1024{return Err("FFprobe returned an oversized media description".into());}
+        serde_json::from_slice(&out.stdout).map_err(|e|format!("Invalid FFprobe response: {e}"))
+    }
+    fn inspect_stream(streams:&Value,formats:&Value)->Result<StreamProbe,String>{
+        let stream=streams["streams"].as_array().and_then(|v|v.first()).ok_or("No video stream in source")?;
+        let format=stream["pix_fmt"].as_str().unwrap_or_default().to_owned();
+        let codec=stream["codec_name"].as_str().unwrap_or_default().to_owned();
+        let tagged_alpha=stream["tags"].as_object().is_some_and(|tags|tags.iter().any(|(k,v)|k.eq_ignore_ascii_case("alpha_mode")&&(v.as_str()==Some("1")||v.as_u64()==Some(1))));
+        let descriptor=formats["pixel_formats"].as_array().and_then(|v|v.iter().find(|p|p["name"].as_str()==Some(format.as_str())));
+        let flag=descriptor.and_then(|v|v["flags"]["alpha"].as_u64()).map(|v|v!=0);
+        // Indexed formats can use a transparent palette. Some formats expose an
+        // alpha stream via container tags even when the primary pix_fmt is opaque.
+        let palette=descriptor.and_then(|v|v["flags"]["palette"].as_u64()).unwrap_or(0)!=0;
+        let alpha=if tagged_alpha||palette{Some(true)}else{flag};
+        Ok(StreamProbe{format,codec,alpha,tagged_alpha})
+    }
+    fn probe_stream(probe:&Path,formats:&Value,path:&Path)->Result<StreamProbe,String>{
+        let streams=probe_json(probe,&["-v","error","-select_streams","v:0","-show_streams","-of","json"],Some(path))?;
+        inspect_stream(&streams,formats)
+    }
+    fn preserve(mode:ConversionMode,source:&StreamProbe)->bool{
+        mode==ConversionMode::PreserveAlpha||source.alpha!=Some(false)
+    }
+    fn input_args(cmd:&mut std::process::Command,source:&StreamProbe,path:&str){
+        cmd.args(["-nostdin","-hide_banner","-loglevel","error"]);
+        if source.tagged_alpha{
+            if source.codec=="vp9"{cmd.args(["-c:v","libvpx-vp9"]);}else if source.codec=="vp8"{cmd.args(["-c:v","libvpx"]);}
+        }
+        cmd.arg("-i").arg(path);
+    }
+    fn convert(exe: &Path, paths: &[String], base: &Path, mode:ConversionMode) -> ResultFiles {
+        let probe=probe_exe(exe);
+        let formats=probe_json(&probe,&["-v","error","-show_pixel_formats","-of","json"],None)?;
         fs::create_dir_all(base).map_err(|e| e.to_string())?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
         let dir = base.join(format!("conversion-{stamp}"));
@@ -403,24 +459,98 @@ mod conversion {
         let mut failures = Vec::new();
         for (i, path) in paths.iter().enumerate() {
             let stem = Path::new(path).file_stem().unwrap_or_default().to_string_lossy();
-            let out = dir.join(format!("{}-{stem}.mp4",i+1));
-            let mut cmd = std::process::Command::new(exe);
-            #[cfg(windows)]
-            { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-            let res = cmd.args(["-nostdin","-hide_banner","-loglevel","error","-n","-i"]).arg(path)
-                .args(["-map","0:v:0","-map","0:a:0?","-c:v","libx264","-preset","fast","-crf","18","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-movflags","+faststart"]).arg(&out).output();
+            let source=match probe_stream(&probe,&formats,Path::new(path)){Ok(v)=>v,Err(e)=>{failures.push(format!("{stem}: {e}"));continue;}};
+            let alpha=preserve(mode,&source);
+            let extension=if alpha{"mov"}else{"mp4"};
+            let suffix=if alpha{"-alpha"}else{""};
+            let out = dir.join(format!("{}-{stem}{suffix}.{extension}",i+1));
+            // Confirm that a source advertised as alpha actually decodes an alpha
+            // plane. Some codecs/container combinations silently decode only RGB/YUV.
+            if source.alpha==Some(true){
+                let mut check=child(exe);
+                input_args(&mut check,&source,path);
+                let filter=if source.format=="pal8"{"format=rgba,alphaextract"}else{"alphaextract"};
+                match check.args(["-map","0:v:0","-vf",filter,"-frames:v","1","-f","null","-"]).output(){
+                    Ok(r) if r.status.success()=>{},
+                    _=>{failures.push(format!("{stem}: the local FFmpeg decoder cannot expose the advertised source alpha plane. Source was left unchanged."));continue;}
+                }
+            }
+            let mut cmd = child(exe);
+            cmd.arg("-n");
+            input_args(&mut cmd,&source,path);
+            cmd.args(["-map","0:v:0","-map","0:a:0?"]);
+            if alpha{
+                cmd.args(["-c:v","prores_ks","-profile:v","4","-pix_fmt","yuva444p10le","-alpha_bits","16","-c:a","pcm_s16le"]);
+            }else{
+                cmd.args(["-c:v","libx264","-preset","fast","-crf","18","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-movflags","+faststart"]);
+            }
+            let res=cmd.arg(&out).output();
             match res {
-                Ok(r) if r.status.success() && out.is_file() => outputs.push(out.to_string_lossy().into_owned()),
+                Ok(r) if r.status.success() && out.is_file() => {
+                    // Never queue an alpha conversion that lacks a decodable alpha pixel format.
+                    if alpha{
+                        match probe_stream(&probe,&formats,&out){
+                            Ok(check) if check.codec=="prores"&&check.alpha==Some(true)=>{},
+                            Ok(check)=>{let _=fs::remove_file(&out);failures.push(format!("{stem}: output has no verified ProRes alpha ({})",check.format));continue;},
+                            Err(e)=>{let _=fs::remove_file(&out);failures.push(format!("{stem}: could not verify alpha output: {e}"));continue;}
+                        }
+                    }
+                    outputs.push(out.to_string_lossy().into_owned());
+                }
                 Ok(r) => { let _ = fs::remove_file(&out); failures.push(format!("{stem}: {}",String::from_utf8_lossy(&r.stderr))); },
                 Err(e) => { let _ = fs::remove_file(&out); failures.push(format!("{stem}: {e}")); },
             }
         }
         Ok(Converted { files: outputs, errors: failures })
     }
+    #[cfg(test)]
+    mod alpha_tests{
+        use super::*;
+        #[test]
+        fn media_converter_detects_alpha_and_does_not_choose_mp4_for_unknown(){
+            let formats=json!({"pixel_formats":[
+                {"name":"argb","flags":{"alpha":1,"palette":0}},
+                {"name":"yuv420p","flags":{"alpha":0,"palette":0}},
+                {"name":"pal8","flags":{"alpha":0,"palette":1}}
+            ]});
+            for (fmt,tag,expected) in [("argb",false,true),("yuv420p",true,true),("pal8",false,true),("unknown",false,true),("yuv420p",false,false)]{
+                let streams=json!({"streams":[{"pix_fmt":fmt,"codec_name":"qtrle","tags":{"alpha_mode":if tag{"1"}else{"0"}}}]});
+                let source=inspect_stream(&streams,&formats).unwrap();
+                assert_eq!(preserve(ConversionMode::Automatic,&source),expected);
+                assert!(preserve(ConversionMode::PreserveAlpha,&source));
+            }
+        }
+        #[test]
+        fn media_converter_alpha_real_movie_when_ffmpeg_available(){
+            let executable=Path::new(if cfg!(windows){"ffmpeg.exe"}else{"ffmpeg"});
+            if child(executable).arg("-version").output().is_err(){
+                assert!(std::env::var_os("JACKCRAFT_REQUIRE_FFMPEG_TEST").is_none(),"FFmpeg required by Windows build");
+                return;
+            }
+            let dir=tempfile::tempdir().unwrap();
+            let raw=dir.path().join("alpha.rgba");
+            let rgba:Vec<u8>=(0..256).flat_map(|i|[220,30,90,match i%16{0..=4=>0,5..=9=>128,_=>255}]).collect();
+            fs::write(&raw,&rgba).unwrap();
+            let source=dir.path().join("graphics.mov");
+            let status=child(executable).args(["-v","error","-y","-f","rawvideo","-pix_fmt","rgba","-s","16x16","-r","24","-i"]).arg(&raw).args(["-c:v","qtrle","-pix_fmt","argb"]).arg(&source).status().unwrap();
+            assert!(status.success());
+            let r=convert(executable,&[source.to_string_lossy().into_owned()],&dir.path().join("converted"),ConversionMode::Automatic).unwrap();
+            assert!(r.errors.is_empty(),"{:?}",r.errors);assert_eq!(r.files.len(),1);
+            assert!(r.files[0].ends_with("-alpha.mov"));
+            let bytes=fs::read(&r.files[0]).unwrap();
+            let movie=filmcraft_codecs::open_bytes("graphics.mov",bytes.into()).unwrap();
+            assert!(movie.info().video.as_ref().unwrap().has_alpha);
+            let f=movie.video_frame(filmcraft_media::FrameRequest::full(filmcraft_time::Tick::ZERO)).unwrap();
+            let pixels=f.to_rgba8();
+            assert!(pixels[3]<=2);
+            assert!(pixels[7*4+3].abs_diff(128)<=3);
+            assert!(pixels[12*4+3]>=253);
+        }
+    }
     pub(super) fn show(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)).id_salt("media-converter"));
         ui.heading(tl!("Media Converter"));
-        ui.label(tl!("Convert unreadable video to H.264 / AAC MP4. Original files are never overwritten."));
+        ui.label(tl!("Automatically preserve transparency in ProRes 4444 MOV; opaque footage uses H.264 MP4. Original files are never overwritten."));
         let Ok(base) = root() else { ui.label("No application data directory"); return; };
         let config = base.join("ffmpeg-path.txt");
         let exe = fs::read_to_string(&config).ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ffmpeg".into());
@@ -434,6 +564,11 @@ mod conversion {
             });
         }
         let busy = ui.ctx().data(|d| d.get_temp::<Pending>(task_id()).is_some());
+        let mode_id=egui::Id::new("jackcraft-converter-force-alpha");
+        let mut force_alpha=ui.ctx().data(|d|d.get_temp::<bool>(mode_id)).unwrap_or(false);
+        ui.add_enabled(!busy,egui::Checkbox::new(&mut force_alpha,tl!("Always use ProRes 4444 (preserve alpha channel)")));
+        ui.ctx().data_mut(|d|d.insert_temp(mode_id,force_alpha));
+        let mode=if force_alpha{ConversionMode::PreserveAlpha}else{ConversionMode::Automatic};
         if busy { ui.label(tl!("Converting… files will be added to the timeline automatically.")); }
         if let Some(mut report) = ui.ctx().data(|d| d.get_temp::<Report>(report_id())) {
             for message in &report.messages { ui.label(message); }
@@ -453,14 +588,14 @@ mod conversion {
                     sequence: app.session.state.active_sequence, at: app.session.playhead() };
                 ctx.data_mut(|d| { d.remove::<Report>(report_id()); d.insert_temp(task_id(),pending); });
                 std::thread::spawn(move || {
-                    let result = convert(Path::new(&exe),&paths,&base.join("Converted Media"));
+                    let result = convert(Path::new(&exe),&paths,&base.join("Converted Media"),mode);
                     if let Ok(mut slot) = task.lock() { *slot = Some(result); }
                     ctx.request_repaint();
                 });
             });
         }
         ui.label(tl!("Converted files are placed at the original playhead on free tracks. If no timeline exists, a new one is created."));
-        ui.label(tl!("Requires FFmpeg installed locally. HDR tone mapping is not yet supported; check converted colours."));
+        ui.label(tl!("Requires FFmpeg and FFprobe installed locally. Transparency must already exist in the source; a previously flattened MP4 cannot restore it. HDR tone mapping is not yet supported; check converted colours."));
     }
 }
 #[cfg(not(target_arch = "wasm32"))]

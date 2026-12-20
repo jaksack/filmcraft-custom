@@ -358,6 +358,17 @@ impl Mp4Source {
                     info.pixel_format = format!("{} {sub}", if info.has_alpha { "YUVA" } else { "YUV" });
                 }
             }
+            if entry.format.0==*b"rle "{
+                info.has_alpha=vp.depth==32;
+                info.pixel_format=if info.has_alpha{"RGBA 8-bit".into()}else{format!("RGB {}-bit",vp.depth)};
+                info.codec="QuickTime Animation".into();
+            }else if entry.format.0==*b"png "{
+                // PNG samples can carry alpha (including indexed transparency).
+                // Preserve RGBA even if an individual frame happens to be opaque.
+                info.has_alpha=true;
+                info.pixel_format="RGBA 8-bit".into();
+                info.codec="QuickTime PNG".into();
+            }
             info
         });
         // one entry per playable audio track (`playable` guarantees a sample description); a track
@@ -692,6 +703,8 @@ pub(crate) fn codec_label(c: &CodecConfig) -> String {
         CodecConfig::Hevc(_) => "HEVC".into(),
         CodecConfig::Vp9(c) => format!("VP9 (Profile {})", c.profile),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"vp08" => "VP8".into(),
+        CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"rle " => "QuickTime Animation".into(),
+        CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"png " => "QuickTime PNG".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"raw " => "Uncompressed RGB".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"2vuy" => "Uncompressed YUV 4:2:2".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"v210" => "Uncompressed YUV 4:2:2 10-bit".into(),

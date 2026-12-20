@@ -33,6 +33,7 @@ pub mod mpeg;
 pub mod mxf;
 pub mod ogg;
 mod stream_color;
+mod quicktime_graphics;
 pub mod video;
 mod webm_alpha;
 pub mod y4m;
@@ -77,7 +78,7 @@ impl From<CodecError> for filmcraft_media::MediaError {
 }
 
 /// Our own (pure-Rust) decoders, in the order they are tried.
-const BUILTIN_FACTORIES: [VideoDecoderFactory; 11] = [
+const BUILTIN_FACTORIES: [VideoDecoderFactory; 12] = [
     video::h264_factory,
     video::hevc_factory,
     video::vp8_factory,
@@ -88,6 +89,7 @@ const BUILTIN_FACTORIES: [VideoDecoderFactory; 11] = [
     video::dnx_factory,
     video::mjpeg_factory,
     video::mpeg2_factory,
+    quicktime_graphics::factory,
     video::raw_factory,
 ];
 

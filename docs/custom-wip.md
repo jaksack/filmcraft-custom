@@ -82,3 +82,44 @@ Source files are never deleted automatically. Windows is required for the accoun
   history, not unattended scheduling when the editor is closed.
 * Platform operations require live owner-authorized account testing after the Windows build.
   No credentials or published test posts are included in the automated build.
+
+## Social account profiles and transparent media
+
+The Content Studio now has a **Social account profile** selector above all tabs.
+Existing Content Studio credentials, queue, editing profiles and media remain at the old
+location under the default **My Socials** profile; existing project media references are
+not moved. Expand **Manage social account profiles** to create or rename profiles.
+Each additional profile owns its own DPAPI-encrypted account credentials, inbox, watch
+folder, editable recipes, completed/scheduled publishing records and queue. Only the
+active profile syncs or publishes; switching is blocked while an upload, export or
+account request is running, and the current unsaved queue is committed before switching.
+Profiles organize accounts within a Windows login; they are not separate OS security
+boundaries. Never share a different person's account credentials without their consent.
+
+Account setup: open the **Accounts** tab in the correct profile, expand **Account setup
+guide**, and follow the official developer dashboard links. Twitch and YouTube use
+the existing authorized browser flows; KICK now also accepts a locally registered developer
+Client ID and masked Client Secret and runs OAuth with PKCE using the exact redirect
+`http://localhost:47831/callback`, requesting only `user:read`. The original manual
+KICK token entry remains available. Individual **Test connection** buttons verify the
+saved account identity or local OBS connection without uploading anything. Instagram
+and Facebook still require owner-authorized professional/Page tokens respectively.
+Save a TikTok handle per profile to identify the intended account for manual handoff.
+No actual tokens/secret files or personal account data are embedded in a build.
+Developer application registration, consent, and live platform tests are performed by
+the account owner on their own computer; KICK remains metadata-only, and TikTok is manual.
+
+The Media Converter now uses local FFprobe's pixel format alpha flag and relevant
+container hints rather than assuming all video is opaque. Opaque footage remains
+H.264/AAC MP4. Transparent or uncertain formats default to ProRes 4444 MOV with
+an alpha plane; an explicit **Always use ProRes 4444** option is available. Output
+alpha format is probed before insertion; original sources are never overwritten.
+Requires both FFmpeg and FFprobe. Source alpha lost in an earlier flattened MP4
+cannot be recovered. Colour/HDR and proprietary or unsupported alpha codec variants
+must still be checked against source footage. Native QuickTime imports now additionally
+decode Animation RLE (16/24/32-bit, including ARGB delta frames and seeking) and PNG
+video samples with alpha, using the same editor playback and compositing engine.
+Existing native H.264/HEVC/ProRes MOV support remains. MOV is a container and not every
+possible codec is supported natively. Synthetic FFmpeg-created transparent test movies
+verify exact alpha for Animation/PNG and near-original alpha for ProRes; the converter
+test makes and converts an actual transparent file, then decodes it in FilmCraft.
