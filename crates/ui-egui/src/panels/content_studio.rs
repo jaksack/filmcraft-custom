@@ -166,7 +166,7 @@ mod desktop {
         base:PathBuf, data:Data, blocked:bool, dirty:bool,
         task:Option<Task>, export:Option<PendingExport>, account_status:Value, vods:Vec<Value>,
         tab:usize, message:String, selected:String, search:String, source:String,
-        profile_name:String, twitch_client:String, token:String, meta_provider:String, page_id:String,
+        profile_name:String, twitch_client:String, token:String, setup_provider:String, page_id:String,
         kick_client:String, kick_secret:String,
         obs_password:String, obs_port:u32, vod_id:String, vod_title:String, vod_end:i32, vod_duration:i32,
         start:f64, end:f64, use_range:bool, publish_path:String, title:String, description:String,
@@ -187,7 +187,7 @@ mod desktop {
             }};
             Self{home,catalog,catalog_ok,social_name:String::new(),base,data,blocked,dirty:false,task:None,export:None,account_status:Value::Null,vods:Vec::new(),
                 tab:0,message,selected:String::new(),search:String::new(),source:"Local".into(),profile_name:String::new(),
-                twitch_client:String::new(),token:String::new(),meta_provider:"instagram".into(),page_id:String::new(),kick_client:String::new(),kick_secret:String::new(),
+                twitch_client:String::new(),token:String::new(),setup_provider:String::new(),page_id:String::new(),kick_client:String::new(),kick_secret:String::new(),
                 obs_password:String::new(),obs_port:4455,vod_id:String::new(),vod_title:String::new(),vod_end:30,vod_duration:30,
                 start:0.0,end:30.0,use_range:false,publish_path:String::new(),title:String::new(),description:String::new(),
                 privacy:"private".into(),schedule:String::new(),made_for_kids:false,destinations:[true,false,false,false],acknowledged:false,
@@ -213,6 +213,10 @@ mod desktop {
         fn account(&self, provider:&str)->Option<(String,String)> {
             self.account_status.as_array()?.iter().find(|a|a["provider"].as_str()==Some(provider) && a["connected"].as_bool()==Some(true))
                 .map(|a|(a["id"].as_str().unwrap_or_default().to_string(),a["name"].as_str().unwrap_or_default().to_string()))
+        }
+        fn app_registered(&self, provider:&str)->bool {
+            self.account_status.as_array().is_some_and(|accounts| accounts.iter().any(|a|
+                a["provider"].as_str()==Some(provider) && a["appRegistered"].as_bool()==Some(true)))
         }
         fn persist(&mut self) {
             if !self.dirty { return; }
@@ -435,86 +439,192 @@ mod desktop {
         });
         if !s.can_switch(){ui.label(tl!("Profile switching is paused while an operation is running or the catalog needs repair."));}
     }
+    fn account_setup_url(provider:&str)->Option<&'static str>{
+        match provider {
+            "twitch"=>Some("https://dev.twitch.tv/console/apps"),
+            "youtube"=>Some("https://console.cloud.google.com/apis/library/youtube.googleapis.com"),
+            "kick"=>Some("https://kick.com/settings/developer"),
+            "instagram"|"facebook"=>Some("https://developers.facebook.com/apps/"),
+            _=>None,
+        }
+    }
+    fn saved_sign_in(provider:&str)->Option<Value>{
+        let op=match provider{
+            "twitch"=>"connect_twitch",
+            "youtube"=>"connect_youtube",
+            "kick"=>"connect_kick_browser",
+            _=>return None,
+        };
+        Some(json!({"op":op,"useSaved":true}))
+    }
+    fn select_account_setup(s:&mut State,provider:&str){
+        if s.setup_provider!=provider {
+            s.token.clear();s.kick_secret.clear();s.obs_password.clear();s.page_id.clear();
+        }
+        s.setup_provider=provider.into();
+    }
     fn accounts(app:&mut FilmcraftApp,ui:&mut Ui,s:&mut State){
-        ui.label(tl!("Connect accounts for the active social profile only. Credentials stay encrypted on this Windows user’s PC; no credentials are included in projects or builds."));
-        ui.label(tl!("All platforms are optional and independent. Leave unused fields blank; connect only the services you want. No minimum number of accounts is required."));
-        ui.label(tl!("Create a separate profile first for another person. The account owner must approve browser sign-in and access permissions."));
-        ui.collapsing(tl!("Account setup guide"),|ui|{
-            ui.label(tl!("Twitch: register a public developer app; redirect URL http://localhost. Copy its Client ID below and authorize your broadcaster account."));
-            ui.label(tl!("YouTube: enable YouTube Data API v3, configure the OAuth consent audience, add the channel owner as a test user if required, then create a Desktop app OAuth client and download its JSON. Testing grants may expire after 7 days."));
-            ui.hyperlink_to(tl!("Enable YouTube Data API v3"),"https://console.cloud.google.com/apis/library/youtube.googleapis.com");
-            ui.hyperlink_to(tl!("Configure Google OAuth audience"),"https://console.cloud.google.com/auth/audience");
-            ui.label(tl!("Instagram: use Instagram API with Instagram Login and a professional creator or business account. Generate a token authorized for profile access and content publishing in the Meta app dashboard."));
-            ui.label(tl!("Facebook: give the owner Page content permissions, then get a Page access token (not a personal user token) and its Page ID."));
-            ui.hyperlink_to(tl!("Meta Graph API Explorer"),"https://developers.facebook.com/tools/explorer/");
-            ui.label(tl!("KICK: authorize your own registered developer app for user:read, obtain a user access token, then verify it below. Connection is metadata-only in this build."));
-            ui.label(tl!("OBS: use local WebSocket port and password; start Replay Buffer in OBS before saving."));
-        });
+        ui.heading(tl!("Link accounts"));
+        ui.label(tl!("Choose a platform to start. Each connection is optional. The setup guide opens the official site in your browser when needed."));
+        ui.label(tl!("Developer app registrations are remembered on this PC after successful sign-in. Each social profile still authorizes its own account. Account credentials and app secrets stay encrypted locally."));
         task_button(app,ui,s,"content.accounts.refresh",tl!("Refresh connection status"),json!({"op":"status"}));
-        for (provider,title) in [("twitch","Twitch"),("obs","OBS Studio"),("youtube","YouTube"),("instagram","Instagram"),("facebook","Facebook Page"),("kick","KICK")] {
-            ui.horizontal_wrapped(|ui|{
+        let mut focus_setup=false;
+        for (provider,title,link) in [
+            ("twitch","Twitch",tl!("Link Twitch")),
+            ("obs","OBS Studio",tl!("Link OBS")),
+            ("youtube","YouTube",tl!("Link YouTube")),
+            ("instagram","Instagram",tl!("Link Instagram")),
+            ("facebook","Facebook Page",tl!("Link Facebook Page")),
+            ("kick","KICK",tl!("Link KICK")),
+            ("tiktok","TikTok",tl!("Set up TikTok handoff")),
+        ]{
+            ui.group(|ui|{
                 ui.strong(title);
-                if let Some((_,name))=s.account(provider){ui.label(if name.is_empty(){"Credentials saved".into()}else{name});
-                    task_button(app,ui,s,&format!("content.verify.{provider}"),tl!("Test connection"),json!({"op":"verify_account","provider":provider}));
-                    task_button(app,ui,s,&format!("content.disconnect.{provider}"),tl!("Disconnect"),json!({"op":"disconnect","provider":provider}));
-                }else{ui.label(tl!("Not connected"));}
+                let connected=s.account(provider);
+                let registered=s.app_registered(provider);
+                if let Some((_,name))=&connected {
+                    ui.label(format!("{}: {}",tl!("Connected"),if name.is_empty(){tl!("Credentials saved")}else{name.as_str()}));
+                }else if provider=="tiktok"{
+                    if s.data.tiktok_handle.trim().is_empty(){ui.label(tl!("Manual upload; no account authorization required."));}
+                    else {ui.label(format!("{}: {}",tl!("Manual upload destination"),s.data.tiktok_handle));}
+                }else if registered{ui.label(tl!("App registered — ready for browser sign-in"));}
+                else {ui.label(tl!("Not connected"));}
+                ui.horizontal_wrapped(|ui|{
+                    let label=if connected.is_some(){tl!("Reconnect")}else{link};
+                    if button(app,ui,&format!("content.link.{provider}"),label,s.task.is_none()&&!s.blocked){
+                        select_account_setup(s,provider);focus_setup=true;
+                        if registered {
+                            if let Some(request)=saved_sign_in(provider){start_task(s,ui.ctx(),request,None);}
+                        }else if let Some(url)=account_setup_url(provider){
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    if button(app,ui,&format!("content.setup.{provider}"),tl!("Setup guide"),s.task.is_none()&&!s.blocked){
+                        select_account_setup(s,provider);focus_setup=true;
+                    }
+                    if connected.is_some(){
+                        task_button(app,ui,s,&format!("content.verify.{provider}"),tl!("Test connection"),json!({"op":"verify_account","provider":provider}));
+                        task_button(app,ui,s,&format!("content.disconnect.{provider}"),tl!("Disconnect"),json!({"op":"disconnect","provider":provider}));
+                    }
+                });
             });
         }
-        ui.separator();ui.heading(tl!("Twitch"));
-        ui.hyperlink_to(tl!("Register a public Twitch developer application"),"https://dev.twitch.tv/console/apps");
-        ui.label(tl!("Public app Client ID (not a client secret)"));ui.text_edit_singleline(&mut s.twitch_client);
-        let client=s.twitch_client.trim().to_string();
-        if button(app,ui,"content.connect.twitch",tl!("Connect Twitch in browser"),!client.is_empty()&&s.task.is_none()){
-            start_task(s,ui.ctx(),json!({"op":"connect_twitch","clientId":client}),None);
-        }
-        ui.separator();ui.heading(tl!("OBS Studio"));
-        ui.label(tl!("Enable OBS WebSocket Server in OBS Tools. Only this PC is contacted."));
-        ui.horizontal(|ui|{ui.label(tl!("Port"));ui.add(egui::DragValue::new(&mut s.obs_port).range(1..=65535));});
-        ui.add(egui::TextEdit::singleline(&mut s.obs_password).password(true).hint_text(tl!("OBS WebSocket password")));
-        if button(app,ui,"content.connect.obs",tl!("Connect OBS"),s.task.is_none()){
-            let password=std::mem::take(&mut s.obs_password);let port=s.obs_port;
-            start_task(s,ui.ctx(),json!({"op":"connect_obs","port":port,"password":password}),None);
-        }
-        ui.separator();ui.heading(tl!("YouTube"));
-        ui.hyperlink_to(tl!("Google Cloud OAuth desktop client setup"),"https://console.cloud.google.com/apis/credentials");
-        ui.label(tl!("Enable YouTube Data API v3, create a Desktop app OAuth client and download its JSON. Sign in through the browser."));
-        if button(app,ui,"content.connect.youtube",tl!("Choose desktop OAuth JSON and connect"),s.task.is_none()){
-            let ctx=ui.ctx().clone();let owner=s.base.clone();
-            app.pick_ui(FileDialog::open_file("Google Desktop OAuth client",&["json"]),move |_,paths|{
-                if let Some(path)=paths.first(){modify(&ctx,&owner,|s|{start_task(s,&ctx,json!({"op":"connect_youtube","clientFile":path}),None);});}
-            });
-        }
-        ui.separator();ui.heading(tl!("KICK"));
-        ui.hyperlink_to(tl!("Register a KICK developer app"),"https://kick.com/settings/developer");
-        ui.label(tl!("Register this exact redirect URL for the local browser sign-in:"));
+        let provider=s.setup_provider.clone();
+        if provider.is_empty(){return;}
+        ui.separator();
+        if focus_setup{ui.scroll_to_cursor(Some(egui::Align::TOP));}
         ui.horizontal_wrapped(|ui|{
-            ui.monospace("http://localhost:47831/callback");
-            if ui.button(tl!("Copy redirect URL")).clicked(){ui.ctx().copy_text("http://localhost:47831/callback".into());}
+            ui.heading(match provider.as_str(){
+                "twitch"=>tl!("Twitch setup"),"obs"=>tl!("OBS setup"),"youtube"=>tl!("YouTube setup"),
+                "kick"=>tl!("KICK setup"),"instagram"=>tl!("Instagram setup"),"facebook"=>tl!("Facebook Page setup"),
+                _=>tl!("TikTok setup"),
+            });
+            if button(app,ui,"content.setup.close",tl!("Close guide"),s.task.is_none()){
+                select_account_setup(s,"");
+            }
         });
-        ui.label(tl!("Client ID"));ui.text_edit_singleline(&mut s.kick_client);
-        ui.add(egui::TextEdit::singleline(&mut s.kick_secret).password(true).hint_text(tl!("Developer app client secret (kept local)")));
-        if button(app,ui,"content.connect.kick.browser",tl!("Connect KICK in browser"),!s.kick_client.trim().is_empty()&&!s.kick_secret.trim().is_empty()&&s.task.is_none()){
-            let client=s.kick_client.trim().to_owned();let secret=std::mem::take(&mut s.kick_secret);
-            start_task(s,ui.ctx(),json!({"op":"connect_kick_browser","clientId":client,"clientSecret":secret}),None);
+        if s.setup_provider.is_empty(){return;}
+        ui.label(tl!("Use the browser account you want linked to the selected social profile. Do not share your secrets or access tokens."));
+        if s.app_registered(&provider) {
+            if let Some(request)=saved_sign_in(&provider){
+                ui.label(tl!("One-time registration already saved. You can sign in directly or change the app registration below."));
+                task_button(app,ui,s,"content.setup.saved",tl!("Sign in with saved app"),request);
+            }
         }
-        ui.label(tl!("KICK currently verifies account identity; native clip/VOD download is not available."));
-        ui.separator();ui.heading(tl!("Meta and manual token connections"));
-        ui.label(tl!("Use an authorised professional Instagram token, Facebook Page token, or KICK user token from the official developer portal. Tokens are not written to the project."));
-        ui.hyperlink_to(tl!("Meta developer tools"),"https://developers.facebook.com/apps/");
-        ui.hyperlink_to(tl!("KICK developer documentation"),"https://docs.kick.com/");
-        egui::ComboBox::from_id_salt("content-token-provider").selected_text(&s.meta_provider).show_ui(ui,|ui|{
-            for provider in ["instagram","facebook","kick"]{ui.selectable_value(&mut s.meta_provider,provider.into(),provider);}
-        });
-        if s.meta_provider=="facebook"{ui.label(tl!("Facebook Page ID"));ui.text_edit_singleline(&mut s.page_id);}
-        ui.add(egui::TextEdit::singleline(&mut s.token).password(true).hint_text(tl!("Access token")));
-        if button(app,ui,"content.connect.token",tl!("Verify and save connection"),!s.token.is_empty()&&s.task.is_none()){
-            let token=std::mem::take(&mut s.token);let provider=s.meta_provider.clone();let page=s.page_id.clone();
-            start_task(s,ui.ctx(),json!({"op":format!("connect_{provider}"),"token":token,"pageId":page}),None);
+        match provider.as_str(){
+            "twitch"=>{
+                ui.label(tl!("1. Open the developer console and sign in. Enable two-factor authentication if required. Register an application named JackCraft (choose a unique name)."));
+                ui.hyperlink_to(tl!("Open Twitch developer console"),"https://dev.twitch.tv/console/apps");
+                ui.label(tl!("2. Add this OAuth redirect URL, select a suitable category and Public client type, then create the app."));
+                ui.horizontal_wrapped(|ui|{
+                    ui.monospace("http://localhost");
+                    if button(app,ui,"content.setup.twitch.redirect",tl!("Copy redirect URL"),true){ui.ctx().copy_text("http://localhost".into());}
+                });
+                ui.label(tl!("3. Open Manage for your app and paste its Client ID (not a secret)."));
+                ui.add(egui::TextEdit::singleline(&mut s.twitch_client).hint_text(tl!("Public Client ID")));
+                let client=s.twitch_client.trim().to_string();
+                if button(app,ui,"content.connect.twitch",tl!("4. Connect Twitch in browser"),!client.is_empty()&&s.task.is_none()){
+                    start_task(s,ui.ctx(),json!({"op":"connect_twitch","clientId":client}),None);
+                }
+                ui.label(tl!("Approve the browser authorization and return here. The app registration is saved only after sign-in succeeds."));
+            }
+            "obs"=>{
+                ui.label(tl!("1. Open OBS Studio on this PC. Choose Tools > WebSocket Server Settings and enable the server and authentication."));
+                ui.hyperlink_to(tl!("Open official OBS setup guide"),"https://obsproject.com/kb/remote-control-guide");
+                ui.label(tl!("2. Enter the port and server password shown in OBS."));
+                ui.horizontal(|ui|{ui.label(tl!("Port"));ui.add(egui::DragValue::new(&mut s.obs_port).range(1..=65535));});
+                ui.add(egui::TextEdit::singleline(&mut s.obs_password).password(true).hint_text(tl!("OBS WebSocket password")));
+                if button(app,ui,"content.connect.obs",tl!("3. Connect OBS"),s.task.is_none()){
+                    let password=std::mem::take(&mut s.obs_password);let port=s.obs_port;
+                    start_task(s,ui.ctx(),json!({"op":"connect_obs","port":port,"password":password}),None);
+                }
+                ui.label(tl!("4. In OBS enable Replay Buffer in Settings > Output and start it before saving replays from the Inbox."));
+            }
+            "youtube"=>{
+                ui.label(tl!("1. Sign in to Google Cloud, create or select a JackCraft project, then enable YouTube Data API v3."));
+                ui.hyperlink_to(tl!("Open YouTube API setup"),"https://console.cloud.google.com/apis/library/youtube.googleapis.com");
+                ui.label(tl!("2. Configure OAuth consent (app name, support and contact email). For a personal account use External audience; add the channel owner as a test user if your project is in Testing. Testing authorizations may expire after seven days."));
+                ui.hyperlink_to(tl!("Open Google OAuth audience"),"https://console.cloud.google.com/auth/audience");
+                ui.label(tl!("3. Create an OAuth Client ID of type Desktop app and download the JSON file. Do not create an API key or a Web client."));
+                ui.hyperlink_to(tl!("Open Google OAuth credentials"),"https://console.cloud.google.com/apis/credentials");
+                if button(app,ui,"content.connect.youtube",tl!("4. Choose desktop OAuth JSON and connect"),s.task.is_none()){
+                    let ctx=ui.ctx().clone();let owner=s.base.clone();
+                    app.pick_ui(FileDialog::open_file("Google Desktop OAuth client",&["json"]),move |_,paths|{
+                        if let Some(path)=paths.first(){modify(&ctx,&owner,|s|{start_task(s,&ctx,json!({"op":"connect_youtube","clientFile":path}),None);});}
+                    });
+                }
+                ui.label(tl!("Choose the correct YouTube channel in the browser, grant access and return here."));
+            }
+            "kick"=>{
+                ui.label(tl!("1. Open KICK developer settings and register an application."));
+                ui.hyperlink_to(tl!("Open KICK developer settings"),"https://kick.com/settings/developer");
+                ui.label(tl!("2. Register this exact redirect URL:"));
+                ui.horizontal_wrapped(|ui|{
+                    ui.monospace("http://localhost:47831/callback");
+                    if button(app,ui,"content.setup.kick.redirect",tl!("Copy redirect URL"),true){ui.ctx().copy_text("http://localhost:47831/callback".into());}
+                });
+                ui.label(tl!("3. Paste the app's Client ID and Client Secret below."));
+                ui.add(egui::TextEdit::singleline(&mut s.kick_client).hint_text(tl!("Client ID")));
+                ui.add(egui::TextEdit::singleline(&mut s.kick_secret).password(true).hint_text(tl!("Client Secret")));
+                if button(app,ui,"content.connect.kick.browser",tl!("4. Connect KICK in browser"),!s.kick_client.trim().is_empty()&&!s.kick_secret.trim().is_empty()&&s.task.is_none()){
+                    let client=s.kick_client.trim().to_owned();let secret=std::mem::take(&mut s.kick_secret);
+                    start_task(s,ui.ctx(),json!({"op":"connect_kick_browser","clientId":client,"clientSecret":secret}),None);
+                }
+                ui.label(tl!("KICK account identity only; clip/VOD downloads are not available."));
+                ui.collapsing(tl!("Use an existing authorized user token instead"),|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut s.token).password(true).hint_text(tl!("KICK user access token")));
+                    if button(app,ui,"content.connect.kick.token",tl!("Verify and save KICK connection"),!s.token.trim().is_empty()&&s.task.is_none()){
+                        let token=std::mem::take(&mut s.token);
+                        start_task(s,ui.ctx(),json!({"op":"connect_kick","token":token}),None);
+                    }
+                });
+            }
+            "instagram"|"facebook"=>{
+                ui.label(tl!("1. Create or select an application in Meta's developer dashboard. Meta requires its own app permissions and authorized tokens; this build cannot skip those steps."));
+                ui.hyperlink_to(tl!("Open Meta developer apps"),"https://developers.facebook.com/apps/");
+                if provider=="instagram"{
+                    ui.label(tl!("2. Set up Instagram API with Instagram Login for your professional Creator or Business account. Authorize instagram_business_basic and instagram_business_content_publishing and generate your Instagram user access token."));
+                    ui.hyperlink_to(tl!("Open Instagram platform documentation"),"https://developers.facebook.com/docs/instagram-platform/");
+                }else{
+                    ui.label(tl!("2. Use Graph API Explorer with your Meta app. Get a Page access token for the Page you manage, with pages_manage_posts, pages_read_engagement and pages_show_list permissions. A personal user token cannot publish as a Page."));
+                    ui.hyperlink_to(tl!("Open Meta Graph API Explorer"),"https://developers.facebook.com/tools/explorer/");
+                    ui.label(tl!("Facebook Page ID"));ui.text_edit_singleline(&mut s.page_id);
+                }
+                ui.label(tl!("3. Enter the authorized token and verify the identity."));
+                ui.add(egui::TextEdit::singleline(&mut s.token).password(true).hint_text(tl!("Access token")));
+                if button(app,ui,"content.connect.token",tl!("Verify and save connection"),!s.token.trim().is_empty()&&(provider!="facebook"||!s.page_id.trim().is_empty())&&s.task.is_none()){
+                    let token=std::mem::take(&mut s.token);let page=s.page_id.clone();
+                    start_task(s,ui.ctx(),json!({"op":format!("connect_{provider}"),"token":token,"pageId":page}),None);
+                }
+                ui.label(tl!("Account verification checks identity. Publishing still depends on the token's granted permissions."));
+            }
+            "tiktok"=>{
+                ui.label(tl!("Enter the optional account name, then open TikTok to sign in. This build prepares the MP4 for manual upload; TikTok Direct Post needs an eligible approved application."));
+                s.dirty|=ui.add(egui::TextEdit::singleline(&mut s.data.tiktok_handle).hint_text(tl!("TikTok username (optional)"))).changed();
+                ui.hyperlink_to(tl!("Open TikTok upload"),"https://www.tiktok.com/upload");
+            }
+            _=>{}
         }
-        ui.separator();ui.heading(tl!("TikTok"));
-        ui.label(tl!("Manual publishing handoff for this private studio. Direct Post requires an approved eligible application. Save the account name to identify which TikTok profile should receive the export."));
-        s.dirty|=ui.add(egui::TextEdit::singleline(&mut s.data.tiktok_handle).hint_text(tl!("TikTok username (optional)"))).changed();
-        ui.hyperlink_to(tl!("TikTok upload"),"https://www.tiktok.com/upload");
     }
     fn inbox(app:&mut FilmcraftApp,ui:&mut Ui,s:&mut State){
         ui.horizontal_wrapped(|ui|{
@@ -830,6 +940,20 @@ mod desktop {
             assert_eq!(load_data(&profile_dir(home,"123")).unwrap().jobs[0].id,"second-job");
             let mut bad=reopened.catalog.clone();bad.profiles[1].id="../Credentials".into();
             assert!(save_catalog(home,&bad).is_err());
+        }
+        #[test]
+        fn content_studio_registered_app_is_not_a_connected_account(){
+            let dir=tempfile::tempdir().unwrap();
+            let mut s=State::new(dir.path().to_path_buf());
+            s.account_status=json!([{"provider":"twitch","connected":false,"appRegistered":true}]);
+            assert!(s.app_registered("twitch"));
+            assert!(s.account("twitch").is_none());
+            assert_eq!(saved_sign_in("twitch").unwrap(),json!({"op":"connect_twitch","useSaved":true}));
+            assert!(saved_sign_in("instagram").is_none());
+            s.setup_provider="instagram".into();s.token="fixture".into();
+            select_account_setup(&mut s,"facebook");
+            assert!(s.token.is_empty());
+            assert!(s.account("facebook").is_none());
         }
         #[test]
         fn content_studio_optional_destinations_do_not_block_connected_accounts(){

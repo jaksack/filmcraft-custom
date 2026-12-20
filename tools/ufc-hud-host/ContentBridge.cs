@@ -97,10 +97,46 @@ internal sealed class ContentBridge(string root)
         try { File.WriteAllBytes(temp, Protect(Encoding.UTF8.GetBytes(account.ToJsonString()), true)); File.Move(temp, path, true); }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
+    // App registrations are distinct from account authorisations. Share only
+    // developer application configuration, never a user token, across profiles.
+    private ContentBridge RegistrationStore()
+    {
+        string home = root;
+        var dir = new DirectoryInfo(root);
+        if (dir.Parent?.Name == "Social Profiles" &&
+            dir.Name.Length is > 0 and <= 64 && dir.Name.All(char.IsAsciiDigit))
+            home = dir.Parent.Parent!.FullName;
+        return new ContentBridge(Path.Combine(home, "App Registrations"));
+    }
+    private static bool CanReuseRegistration(string provider, JsonObject? a) =>
+        (provider is "twitch" or "youtube" or "kick") &&
+        !string.IsNullOrWhiteSpace(Text(a, "client")) &&
+        (provider != "kick" || !string.IsNullOrWhiteSpace(Text(a, "secret")));
+    private JsonObject? Registration(string provider)
+    {
+        if (provider is not ("twitch" or "youtube" or "kick")) return null;
+        var saved = RegistrationStore().Load(provider);
+        if (CanReuseRegistration(provider, saved)) return saved;
+        // Older installations can reuse the current account's app configuration;
+        // this does not reuse the existing account's authorization.
+        var legacy = Load(provider);
+        if (!CanReuseRegistration(provider, legacy)) return null;
+        string client = Need(legacy!, "client"), secret = Text(legacy, "secret");
+        RememberRegistration(provider, client, secret);
+        return new JsonObject { ["client"] = client, ["secret"] = secret };
+    }
+    private JsonObject RequireRegistration(string provider) =>
+        Registration(provider) ?? throw new Friendly("Register the developer application first.");
+    private void RememberRegistration(string provider, string client, string secret = "")
+    {
+        RegistrationStore().Save(provider, new JsonObject { ["client"] = client, ["secret"] = secret });
+    }
     private object Status() => Providers.Select(p =>
     {
-        try { var a = Load(p); return new { provider = p, connected = a != null, name = Text(a, "name"), id = Text(a, "id") }; }
-        catch { return new { provider = p, connected = false, name = "Reconnect required", id = "" }; }
+        bool setup;
+        try { setup = Registration(p) != null; } catch { setup = false; }
+        try { var a = Load(p); return new { provider = p, connected = a != null, name = Text(a, "name"), id = Text(a, "id"), appRegistered = setup }; }
+        catch { return new { provider = p, connected = false, name = "Reconnect required", id = "", appRegistered = setup }; }
     }).ToArray();
 
     // Windows DPAPI CurrentUser, with UI disabled. No new NuGet dependency.
@@ -141,11 +177,30 @@ internal sealed class ContentBridge(string root)
             byte[] original = Encoding.UTF8.GetBytes("content bridge test");
             byte[] protectedBytes = Protect(original.ToArray(), true);
             byte[] decrypted = Protect(protectedBytes, false);
-            return decrypted.SequenceEqual(original) && Digest("abc").Length == 64 && E("a&b") == "a%26b";
+            return decrypted.SequenceEqual(original) && Digest("abc").Length == 64 && E("a&b") == "a%26b" && RegistrationSelfTest();
         }
         catch { return false; }
     }
 
+    private static bool RegistrationSelfTest()
+    {
+        string home = Path.Combine(Path.GetTempPath(), "jackcraft-registration-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var first = new ContentBridge(home);
+            var second = new ContentBridge(Path.Combine(home, "Social Profiles", "123"));
+            first.Save("twitch", new JsonObject { ["client"] = "fixture-id", ["token"] = "fixture-user-token" });
+            if (second.Registration("twitch") != null) return false;
+            first.RememberRegistration("twitch", "fixture-id");
+            var reusable = second.Registration("twitch");
+            if (Text(reusable,"client") != "fixture-id" || reusable?["token"] != null || second.Load("twitch") != null)
+                return false;
+            second.RememberRegistration("kick", "fixture-kick-id", "fixture-app-secret");
+            var kick = first.Registration("kick");
+            return Text(kick,"client") == "fixture-kick-id" && Text(kick,"secret") == "fixture-app-secret" && first.Load("kick") == null;
+        }
+        finally { if (Directory.Exists(home)) Directory.Delete(home, true); }
+    }
     private static async Task<JsonObject> Response(HttpResponseMessage r, string action)
     {
         if (!r.IsSuccessStatusCode) throw new Friendly(action + " failed (HTTP " + (int)r.StatusCode + "). Check account permissions and try again.");
@@ -183,7 +238,7 @@ internal sealed class ContentBridge(string root)
     }
     private async Task<object> ConnectTwitch(JsonObject request)
     {
-        string client = Need(request, "clientId").Trim();
+        string client = (request["useSaved"]?.GetValue<bool>() == true ? Need(RequireRegistration("twitch"), "client") : Need(request, "clientId")).Trim();
         var start = await Form("https://id.twitch.tv/oauth2/device", ("client_id", client), ("scopes", TwitchScopes));
         string device = Need(start, "device_code");
         string uri = Need(start, "verification_uri");
@@ -213,6 +268,7 @@ internal sealed class ContentBridge(string root)
             var identity = await Get("https://id.twitch.tv/oauth2/validate", Need(a,"token"));
             a["id"] = NumericId(Need(identity, "user_id"));
             a["name"] = Need(identity, "login");
+            RememberRegistration("twitch", client);
             Save("twitch", a);
             return Status();
         }
@@ -335,10 +391,19 @@ internal sealed class ContentBridge(string root)
     // Google installed-app OAuth: loopback-only, random port, PKCE and state.
     private async Task<object> ConnectYouTube(JsonObject request)
     {
-        string file = Need(request,"clientFile");
-        if (new FileInfo(file).Length > 100_000) throw new Friendly("Choose a Google desktop OAuth client JSON file.");
-        var installed = JsonNode.Parse(await File.ReadAllTextAsync(file))?["installed"] ?? throw new Friendly("Google OAuth client must be of type Desktop app.");
-        string client = Need(installed,"client_id"), secret = Text(installed,"client_secret");
+        string client, secret;
+        if (request["useSaved"]?.GetValue<bool>() == true)
+        {
+            var registration = RequireRegistration("youtube");
+            client = Need(registration,"client"); secret = Text(registration,"secret");
+        }
+        else
+        {
+            string file = Need(request,"clientFile");
+            if (new FileInfo(file).Length > 100_000) throw new Friendly("Choose a Google desktop OAuth client JSON file.");
+            var installed = JsonNode.Parse(await File.ReadAllTextAsync(file))?["installed"] ?? throw new Friendly("Google OAuth client must be of type Desktop app.");
+            client = Need(installed,"client_id"); secret = Text(installed,"client_secret");
+        }
         string verifier = Base64Url(RandomNumberGenerator.GetBytes(48)), state = Base64Url(RandomNumberGenerator.GetBytes(32));
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -389,6 +454,7 @@ internal sealed class ContentBridge(string root)
         var channel = await Get("https://youtube.googleapis.com/youtube/v3/channels?part=snippet&mine=true",Need(a,"token"));
         var firstChannel = Array(channel,"items").FirstOrDefault() ?? throw new Friendly("No YouTube channel was found for this login.");
         a["id"] = Need(firstChannel,"id"); a["name"] = Need(firstChannel["snippet"]!,"title");
+        RememberRegistration("youtube", client, secret);
         Save("youtube",a);
         return Status();
     }
@@ -595,8 +661,9 @@ internal sealed class ContentBridge(string root)
     // Authorize only user:read via the registered loopback callback and PKCE.
     private async Task<object> ConnectKickBrowser(JsonObject request)
     {
-        var client = Need(request,"clientId").Trim();
-        var secret = Need(request,"clientSecret").Trim();
+        var registration = request["useSaved"]?.GetValue<bool>() == true ? RequireRegistration("kick") : null;
+        var client = (registration == null ? Need(request,"clientId") : Need(registration,"client")).Trim();
+        var secret = (registration == null ? Need(request,"clientSecret") : Need(registration,"secret")).Trim();
         var verifier = Base64Url(RandomNumberGenerator.GetBytes(48));
         var state = Base64Url(RandomNumberGenerator.GetBytes(32));
         var listener = new TcpListener(IPAddress.Loopback,47831);
@@ -645,6 +712,7 @@ internal sealed class ContentBridge(string root)
         var who=await Get("https://api.kick.com/public/v1/users",Need(a,"token"));
         var me=Array(who,"data").FirstOrDefault()??throw new Friendly("KICK returned no connected user.");
         a["id"]=NumericId(Need(me,"user_id"));a["name"]=Need(me,"name");
+        RememberRegistration("kick",client,secret);
         Save("kick",a);return Status();
     }
     private async Task<object> VerifyAccount(string provider)
