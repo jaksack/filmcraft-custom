@@ -614,7 +614,7 @@ mod desktop {
         ui.label(tl!("Use OBS recordings or authorised exports of your own VODs. Full remote YouTube and KICK VOD downloads are not exposed by their supported APIs."));
         ui.hyperlink_to(tl!("YouTube Studio"),"https://studio.youtube.com/");
         ui.hyperlink_to(tl!("KICK creator dashboard"),"https://kick.com/dashboard");
-        if button(app,ui,"content.vods.import",tl!("Import local VOD…"),!s.blocked){pick_files(app,ui.ctx().clone(),"Local VOD".into());}
+        if button(app,ui,"content.vods.import",tl!("Import local VOD…"),!s.blocked){pick_files(app,ui.ctx().clone(),"Local VOD".into(),s.base.clone());}
     }
     fn recipe_picker(ui:&mut Ui,s:&mut State){
         let name=s.recipe().name;
