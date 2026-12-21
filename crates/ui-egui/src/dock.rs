@@ -47,10 +47,11 @@ pub enum PanelKind {
     ReferenceMonitor,
     Timecode,
     ProjectNotes,
+    Sound,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 32] = [
+    pub const ALL: [PanelKind; 33] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -83,6 +84,7 @@ impl PanelKind {
         PanelKind::ReferenceMonitor,
         PanelKind::Timecode,
         PanelKind::ProjectNotes,
+        PanelKind::Sound,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -119,6 +121,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
+            PanelKind::Sound => "Sound",
         }
     }
     pub fn id(self) -> String {
@@ -635,7 +638,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             Ratio(0.52),
             hsplit(
                 Ratio(0.46),
-                tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0),
+                tabs(&[Project, MediaBrowser, Sound, Libraries, Info, Effects, Markers, History], 0),
                 hsplit(Ratio(0.5), tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0), tabs(&[Program], 0)),
             ),
             bottom_editing(),
@@ -665,7 +668,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 hsplit(Ratio(0.5), tabs(&[AudioTrackMixer, Source, AudioClipMixer, EffectControls], 0), tabs(&[Program], 0)),
                 hsplit(Ratio(0.3), tabs(&[Project, MediaBrowser, Effects, Markers, History], 0), bottom_editing()),
             ),
-            tabs(&[EssentialSound, TextToSpeech], 0),
+            tabs(&[EssentialSound, Sound, TextToSpeech], 0),
         ),
         // 0.78, not production's 0.79: next's group frame takes about 13 pt more of the right column,
         // and the Essential Graphics Style row (130 pt of label, six 26 pt buttons) only fits beside
@@ -701,7 +704,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
         ),
         "Content Studio" => hsplit(
             Ratio(0.38),
-            tabs(&[ContentStudio, Project, MediaBrowser], 0),
+            tabs(&[ContentStudio, Sound, Project, MediaBrowser], 0),
             vsplit(Ratio(0.55), tabs(&[Program, Source, EffectControls, Text], 0), bottom_editing()),
         ),
         "All Panels" => vsplit(
@@ -711,7 +714,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 tabs(&[Source, EffectControls, AudioClipMixer, Metadata, LumetriScopes, Text], 0),
                 hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer, MediaConverter], 0)),
             ),
-            hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History, ContentStudio], 0), bottom_editing()),
+            hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Sound, Libraries, Info, Effects, Markers, History, ContentStudio], 0), bottom_editing()),
         ),
         // Editing (default), Learning, Review — Premiere 26 factory layout:
         // top: Source group | Program | Properties; bottom: Project group | Tools | Timeline | Meters.
@@ -722,7 +725,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 hsplit(Ratio(0.5), tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0), tabs(&[Program], 0)),
                 tabs(&[Properties, EssentialGraphics, Text, LumetriColor], 0),
             ),
-            hsplit(Ratio(0.29), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
+            hsplit(Ratio(0.29), tabs(&[Project, MediaBrowser, Sound, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),
     }
 }
