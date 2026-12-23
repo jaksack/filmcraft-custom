@@ -24,6 +24,7 @@ pub mod custom_tools;
 pub mod ufc_hud_studio;
 pub mod content_studio;
 pub mod sound;
+pub mod video_library;
 pub mod graphic_assets;
 pub mod masks;
 pub mod media_browser;
@@ -159,6 +160,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect)
         PanelKind::MediaConverter => custom_tools::converter_panel(app, ui, rect),
         PanelKind::UfcHudStudio => ufc_hud_studio::show(app, ui, rect),
         PanelKind::GraphicAssets => graphic_assets::show(app, ui, rect),
+        PanelKind::VideoLibrary => video_library::show(app, ui, rect),
         PanelKind::Sound => sound::show(app, ui, rect),
         PanelKind::ContentStudio => content_studio::show(app, ui, rect),
         PanelKind::Properties if graphics::graphic_selected(app) => graphics::properties(app, ui, rect),

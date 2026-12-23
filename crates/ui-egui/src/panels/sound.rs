@@ -12,7 +12,7 @@ pub fn show(_: &mut FilmcraftApp, ui:&mut Ui, rect:Rect) {
 pub use desktop::show;
 
 #[cfg(windows)]
-mod desktop {
+pub(crate) mod desktop {
     use super::*;
     use std::{fs, path::{Path,PathBuf}, process::{Command,Stdio}, os::windows::process::CommandExt,
         sync::{Arc,Mutex}, time::{Duration,Instant,SystemTime}};
@@ -20,7 +20,7 @@ mod desktop {
     const BANKS:[&str;2]=["Sound Effects","Music"];
     const DAY:Duration=Duration::from_secs(86400);
     fn library(home:&Path, bank:usize)->PathBuf {home.join("Audios").join(BANKS[bank])}
-    fn executable(home:&Path)->PathBuf {home.join("YT-DLP").join("yt-dlp.exe")}
+    pub(crate) fn executable(home:&Path)->PathBuf {home.join("YT-DLP").join("yt-dlp.exe")}
     fn audio(path:&Path)->bool {
         path.extension().and_then(|x|x.to_str()).is_some_and(|x|
             matches!(x.to_ascii_lowercase().as_str(),"wav"|"mp3"|"flac"|"m4a"|"aac"|"ogg"|"opus"|"aif"|"aiff"))
@@ -37,7 +37,7 @@ mod desktop {
         Ok(paths)
     }
     // Rebuild a single canonical HTTPS watch link. No extra arguments, playlists or arbitrary hosts.
-    fn video_id(input:&str)->Option<&str>{
+    pub(crate) fn video_id(input:&str)->Option<&str>{
         let raw=input.trim();
         let link=raw.strip_prefix("https://").or_else(||raw.strip_prefix("http://")).unwrap_or(raw);
         let (host,tail)=link.split_once('/')?;
@@ -54,7 +54,7 @@ mod desktop {
         };
         (id.len()==11 && id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_')).then_some(id)
     }
-    fn ffmpeg(home:&Path)->Option<PathBuf>{
+    pub(crate) fn ffmpeg(home:&Path)->Option<PathBuf>{
         let configured=filmcraft_engine::autosave::default_data_dir()
             .and_then(|p|fs::read_to_string(p.join("ffmpeg-path.txt")).ok())
             .map(|s|PathBuf::from(s.trim()));
@@ -65,13 +65,13 @@ mod desktop {
         }
         choices.into_iter().find(|p|p.is_file()&&p.with_file_name("ffprobe.exe").is_file())
     }
-    fn command(home:&Path)->Command{
+    pub(crate) fn command(home:&Path)->Command{
         let mut cmd=Command::new(executable(home));
         cmd.creation_flags(0x08000000).stdin(Stdio::null()).current_dir(home.join("YT-DLP"))
             .args(["--ignore-config","--no-plugin-dirs","--socket-timeout","15","--retries","2"]);
         cmd
     }
-    fn update(home:&Path)->Result<(),String>{
+    pub(crate) fn update(home:&Path)->Result<(),String>{
         let marker=home.join("YT-DLP/last-stable-check");
         if fs::metadata(&marker).and_then(|m|m.modified()).ok().and_then(|t|t.elapsed().ok()).is_some_and(|age|age<DAY){
             return Ok(());

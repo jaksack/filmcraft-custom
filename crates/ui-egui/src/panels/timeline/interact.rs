@@ -1446,6 +1446,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             let all_enabled = !picked.is_empty() && picked.iter().all(|it| it.enabled);
             let linked = picked.iter().any(|it| it.link.is_some());
             let mut first = true;
+            #[cfg(windows)]
+            if let Some(clip)=ctx.data(|d|d.get_temp::<ClipId>(menu_clip_id)){
+                crate::panels::video_library::menu(app,&ctx,ui,clip);
+            }
             for group in CLIP_MENU {
                 if !std::mem::take(&mut first) {
                     ui.separator();

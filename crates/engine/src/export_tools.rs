@@ -1283,3 +1283,28 @@ mod guard_tests {
         assert!(matches!(&*result.lock().unwrap(), Some(Err(_))));
     }
 }
+
+/// Render just one library clip and its linked source audio from a detached snapshot.
+pub fn export_library_clip(s:&mut Session, clip:filmcraft_project::ClipId, path:&str)->Result<u64>{
+    let seq=s.state.active_sequence.ok_or(EngineError::NoSequence)?;
+    let mut project=s.project.clone();
+    let q=Arc::make_mut(&mut project).sequence_mut(seq).ok_or(EngineError::NoSequence)?;
+    let source=q.video_tracks.iter().flat_map(|t|t.items.iter()).find(|c|c.id==clip)
+        .ok_or_else(||EngineError::Other("Choose a library video clip".into()))?.clone();
+    if !source.enabled{return Err(EngineError::Other("Enable the clip before saving.".into()));}
+    q.caption_tracks.clear();
+    for t in &mut q.video_tracks{
+        t.items.retain(|c|c.id==clip);
+        t.transitions.retain(|v| (v.from==Some(clip)&&v.to.is_none())||(v.to==Some(clip)&&v.from.is_none()));
+        if !t.items.is_empty() && (!t.enabled || t.muted) {return Err(EngineError::Other("Enable the video track before saving.".into()));}
+    }
+    for t in &mut q.audio_tracks{
+        t.items.retain(|c|source.link.is_some() && c.link==source.link && c.item==source.item);
+        t.transitions.clear();
+    }
+    let (_,mut settings)=settings_from_params(s,&json!({"format":"h264","bitrateKbps":20000,"audio":true,"audioCodec":"aac","burnCaptions":false}),"file.exportMedia")?;
+    settings.range=Some(TimeRange::new(source.start,source.duration));
+    settings.path=path.to_owned();
+    spawn_export(s,project,seq,settings,"Update saved video".into(),false)
+}
+

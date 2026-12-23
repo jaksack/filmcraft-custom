@@ -50,6 +50,8 @@ impl FilmcraftApp {
         panels::ufc_hud_studio::poll(self, &ctx);
         #[cfg(windows)]
         panels::content_studio::poll(self, &ctx);
+        #[cfg(windows)]
+        panels::video_library::poll(self, &ctx);
         // Text to Speech panel selection and its repaint cadence are presentation state; they do
         // not poll a background queue.
         panels::tts::follow_selection(self);
